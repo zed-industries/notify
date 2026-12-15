@@ -1,6 +1,6 @@
 [package]
 name = "notify-debouncer-full"
-version = "0.8.0-rc.2"
+version = "0.8.0"
 description = "notify event debouncer optimized for ease of use"
 documentation = "https://docs.rs/notify-debouncer-full"
 authors = ["Daniel Faust <hessijames@gmail.com>"]
@@ -11,6 +11,10 @@ rust-version.workspace = true
 edition.workspace = true
 homepage.workspace = true
 repository.workspace = true
+
+[package.metadata.docs.rs]
+features = ["crossbeam-channel", "flume", "futures", "serde", "tokio", "web-time"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["macos_fsevent"]
@@ -42,6 +46,5 @@ pretty_assertions.workspace = true
 rstest.workspace = true
 serde.workspace = true
 deser-hjson.workspace = true
-rand.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, default-features = true, features = ["time", "rt", "macros"] }

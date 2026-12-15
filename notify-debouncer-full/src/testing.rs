@@ -1,7 +1,8 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
+    fmt::Debug,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use file_id::FileId;
@@ -13,7 +14,7 @@ use notify::{
     },
 };
 
-use crate::{DebounceDataInner, DebouncedEvent, FileIdCache, Queue};
+use crate::{DebounceDataInner, DebouncedEvent, FileIdCache, Queue, Vacated, time::Instant};
 
 pub(crate) use schema::TestCase;
 
@@ -125,8 +126,8 @@ impl schema::Error {
         let kind = match &*self.kind {
             "path-not-found" => ErrorKind::PathNotFound,
             "watch-not-found" => ErrorKind::WatchNotFound,
-            "max-files-watch" => ErrorKind::MaxFilesWatch,
             "fs-event-stream-start" => ErrorKind::FsEventStreamStart,
+            "max-files-watch" => ErrorKind::MaxFilesWatch,
             _ => panic!("unknown error type `{}`", self.kind),
         };
         let mut error = Error::new(kind);
@@ -219,7 +220,7 @@ impl schema::Event {
 
 impl schema::State {
     pub(crate) fn into_debounce_data_inner(self, time: Instant) -> DebounceDataInner<TestCache> {
-        let queues = self
+        let queues: BTreeMap<_, _> = self
             .queues
             .into_iter()
             .map(|(path, queue)| {
@@ -256,25 +257,83 @@ impl schema::State {
 
         let cache = TestCache::new(cache, file_system);
 
-        let rename_event = self.rename_event.map(|e| {
-            let file_id = e.file_id.map(|id| FileId::new_inode(id, id));
-            let event = e.into_debounced_event(time, None);
-            (event, file_id)
-        });
+        let rename_events = self
+            .rename_event
+            .into_iter()
+            .map(|e| {
+                let file_id = e.file_id.map(|id| FileId::new_inode(id, id));
+                let event = e.into_debounced_event(time, None);
+                (event, file_id)
+            })
+            .collect();
 
         let rescan_event = self
             .rescan_event
             .map(|e| e.into_debounced_event(time, None));
 
         DebounceDataInner {
+            vacated: renames(&queues)
+                .map(|rename| {
+                    let nanos = rename.time.saturating_duration_since(time).as_nanos();
+                    let vacated = Vacated::new(nanos as u64, None);
+                    (rename.paths[0].as_path().into(), vacated)
+                })
+                .collect(),
             queues,
             roots: VecDeque::new(),
             cache,
-            rename_event,
+            rename_events,
+            pending_rename_destinations: Vec::new(),
             rescan_event,
             errors: Vec::new(),
             timeout: Duration::from_millis(self.timeout.unwrap_or(50)),
+            created: time,
+            waits: false,
         }
+    }
+}
+
+fn renames(queues: &BTreeMap<PathBuf, Queue>) -> impl Iterator<Item = &DebouncedEvent> {
+    queues
+        .values()
+        .filter_map(|queue| Some(&queue.events[queue.rename_index()?]))
+}
+
+/// Checks that `vacated` matches queued renames and has no stale per-tick indices.
+pub(crate) fn assert_vacated_paths<T: FileIdCache>(
+    state: &DebounceDataInner<T>,
+    context: &dyn Debug,
+) {
+    let mut vacated: Vec<(&Path, &Vacated)> = state
+        .vacated
+        .iter()
+        .map(|(path, vacated)| (path.as_ref(), vacated))
+        .collect();
+    let mut renames: Vec<_> = renames(&state.queues).collect();
+    vacated.sort_by_key(|&(path, _)| path);
+    renames.sort_by(|left, right| left.paths[0].cmp(&right.paths[0]));
+    assert_eq!(
+        vacated.iter().map(|&(path, _)| path).collect::<Vec<_>>(),
+        renames
+            .iter()
+            .map(|rename| rename.paths[0].as_path())
+            .collect::<Vec<_>>(),
+        "vacated paths: {context:?}"
+    );
+    for ((path, vacated), rename) in vacated.into_iter().zip(renames) {
+        // Deferred entries store a later tick; others retain the rename timestamp.
+        let (time, now) = (state.nanos(rename.time), state.nanos(crate::time::now()));
+        let times = if vacated.waits {
+            time + 1..=now
+        } else {
+            time..=time
+        };
+        assert!(
+            times.contains(&vacated.time),
+            "time of {path:?}: {context:?}"
+        );
+        assert!(!vacated.waits || state.waits, "{path:?} waits: {context:?}");
+        assert_eq!(vacated.waiting, None, "waiting events: {context:?}");
     }
 }
 
@@ -302,6 +361,12 @@ impl FileIdCache for TestCache {
             {
                 self.paths.insert(file_path.clone(), *file_id);
             }
+        }
+    }
+
+    fn add_single_path(&mut self, path: &Path) {
+        if let Some(file_id) = self.file_system.get(path) {
+            self.paths.insert(path.to_path_buf(), *file_id);
         }
     }
 

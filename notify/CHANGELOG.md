@@ -2,6 +2,163 @@
 
 ## unreleased
 
+- DEPS: upgrade `windows-sys` to 0.101
+- FIX: [macOS] an idle `FsEventWatcher` no longer wakes its runloop thread twice a second: `stop()` signals a runloop source that stops the runloop from inside, so the runloop waits without a timeout and a stop sent before it is entered is still not lost [#1127]
+- FIX: [macOS] avoid late events for changes made right after the first `watch` [#1120]
+- FIX: [inotify, kqueue] keep watching the new entries of a non-recursively watched directory that a recursive watch still covers, when `unwatch` removes another recursive watch above both
+- FIX: [kqueue] `unwatch` and `watch` accept another spelling of a watched path, such as `dir` for `dir/`
+- FIX: [kqueue] a trailing slash on a symbolic link no longer keeps the entries below it watched when links are not followed
+- FIX: [inotify] drop the watch below a followed symbolic link that a rename replaces, so the changes of its old target are no longer reported under its path
+- FIX: [inotify] keep the watch of a just-recreated path when its parent is also watched
+- PERF: [inotify] read a new directory below a recursive watch once, not once for each symbolic link or watch that leads to it [#1133]
+
+[#1120]: https://github.com/notify-rs/notify/pull/1120
+[#1127]: https://github.com/notify-rs/notify/pull/1127
+[#1133]: https://github.com/notify-rs/notify/pull/1133
+
+## notify 9.0.0 (2026-11-21)
+
+notify 9 requires Rust 1.91 and works with version 0.8 of both debouncers. For examples and backend-specific changes, see the [v8 to v9 migration guide](../docs/UPGRADING_V8_TO_V9.md).
+
+- `Watcher::update_paths` replaces `Watcher::paths_mut` for batched changes. `Watcher::watched_paths` lists registrations as `WatchedPath` values.
+- Event paths preserve the registered path, including relative roots. Watching the same path again replaces its settings.
+- `Config` no longer implements `Copy`. Use constructors for `Error` and include a wildcard arm when matching `ErrorKind`.
+- `Config::with_event_kinds` filters events by kind. `WatchPathConfig::with_user_data` attaches a caller-supplied ID to events and errors from a watch.
+- With the `futures` or `tokio` feature enabled, watchers can use the corresponding unbounded channel sender as an event handler.
+- `PollWatcher` reports file writes as data changes and classifies created and removed entries by type.
+- Native builds on FreeBSD 14.5 and later select inotify by default. The `freebsd_inotify` feature selects it when cross-compiling for those versions.
+
+## notify 9.0.0-rc.9 (2026-11-15)
+
+- CHANGE: `Watcher::watched_paths` returns `Vec<WatchedPath>` instead of `Vec<(PathBuf, RecursiveMode)>`. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#custom-watchers-and-additional-configuration) [#1106] **breaking**
+- CHANGE: `PathOp` is now `#[non_exhaustive]`. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#2-watcherpaths_mut-was-removed) [#1106] **breaking**
+- CHANGE: `Config` no longer implements `Copy`. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#9-config-is-no-longer-copy) [#1106] **breaking**
+- CHANGE: [Windows] remove the undocumented `windows::MetaEvent` and `ReadDirectoryChangesWatcher::create`. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#10-undocumented-windows-items-were-removed) [#1106] **breaking**
+- CHANGE: exclude `ACCESS_CLOSE_NOWRITE` from `Config::default()`, restoring v8's default event kinds. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#event-kind-filtering-was-added) [#1096]
+- CHANGE: [poll] report file content changes as `Modify(Data(Any))` instead of `Modify(Metadata(WriteTime))`. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#event-details-and-rescan-notifications) [#1101]
+- CHANGE: [poll] classify create and remove events as `File`, `Folder`, or `Other` instead of `Any`. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#event-details-and-rescan-notifications) [#1107]
+- CHANGE: [macOS] return `ErrorKind::WatchStartFailed` instead of `ErrorKind::Generic` when an FSEvents stream cannot be created or started. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#watch-errors-and-incomplete-recursive-coverage) [#1108]
+- DEPS: upgrade `notify-types` to 2.3.1
+- FIX: [inotify, kqueue, poll, Windows] return worker thread creation failures as `ErrorKind::Io` instead of constructing an unusable watcher [#1108]
+- FIX: [Windows] preserve OS errors from semaphore creation as `ErrorKind::Io` instead of `ErrorKind::Generic` [#1108]
+- FIX: [poll] detect file changes when size changes or modification time moves backwards [#1101]
+- FIX: [inotify] avoid extra rename events without a tracker for subdirectories of recursive watches [#1096]
+- FIX: [inotify] report renames with `MODIFY_NAME` alone; stop watching directories moved outside recursive roots even when rename events are filtered [#1096]
+- FIX: [inotify] prevent large recursive registrations from overflowing the default inotify queue with directory access events [#1096]
+- PERF: [inotify, kqueue] stop scanning every watch when a watched path is removed, renamed, or unwatched; the cost now depends on the size of its subtree [#1094]
+- FIX: [inotify, kqueue] retry incomplete recursive watches on repeated `watch()` calls; inotify follows replaced paths, and kqueue processes pending rename/delete events before rewatching [#1093]
+- FIX: [inotify, kqueue] make `unwatch` remove only explicit watches and preserve ancestor recursive coverage. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#watch-errors-and-incomplete-recursive-coverage) [#1097]
+- FIX: [kqueue] honor `follow_symlinks` for new symlinks and detect new entries under recursively watched symlink roots [#1097]
+- FIX: [macOS] preserve existing FSEvents watches when a path update exceeds the root limit. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#watch-errors-and-incomplete-recursive-coverage) [#1098]
+- FIX: [macOS] filter events predating watch registration when rebuilding the FSEvents stream [#1100]
+- FIX: [Windows] return `ErrorKind::PathNotFound` instead of `ErrorKind::Generic` when watching a path that does not exist; other failures to stat the path are now reported as `ErrorKind::Io`. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#watch-errors-and-incomplete-recursive-coverage) [#1102]
+
+[#1093]: https://github.com/notify-rs/notify/pull/1093
+[#1094]: https://github.com/notify-rs/notify/pull/1094
+[#1096]: https://github.com/notify-rs/notify/pull/1096
+[#1097]: https://github.com/notify-rs/notify/pull/1097
+[#1098]: https://github.com/notify-rs/notify/pull/1098
+[#1100]: https://github.com/notify-rs/notify/pull/1100
+[#1101]: https://github.com/notify-rs/notify/pull/1101
+[#1102]: https://github.com/notify-rs/notify/pull/1102
+[#1106]: https://github.com/notify-rs/notify/pull/1106
+[#1107]: https://github.com/notify-rs/notify/pull/1107
+[#1108]: https://github.com/notify-rs/notify/pull/1108
+
+## notify 9.0.0-rc.8 (2026-11-09)
+
+- CHANGE: raise MSRV from 1.88 to 1.91
+- CHANGE: `Error` gains a private field; `ErrorKind` and `UpdatePathsError` are now `#[non_exhaustive]`. Use error constructors (including `UpdatePathsError::new`), `..` in struct patterns, and wildcard enum matches [#1060] [#1071] **breaking**
+- DEPS: upgrade `notify-types` to 2.3.0 for per-watch user data support
+- FEATURE: add `WatchPathConfig::with_user_data(u64)` to identify watches through `Event::user_data()` and `Error::user_data()` on all backends, including failed batch operations via `UpdatePathsError.source` [#1012] [#388]
+- FEATURE: [Windows] add opt-in `Config::with_windows_extended_information` for file/folder classification in create/remove events; unsupported APIs and filesystems return errors [#261] [#1061]
+- PERF: [Windows] share parent-directory watches across individual file watches, reuse buffers, and skip work for filtered events. Idle polling is removed, and configuration changes wake the watcher immediately. Buffers are now 64 KiB per OS watch, up from 16 KiB [#1056] [#1077]
+- PERF: [inotify, kqueue] speed up unwatch, especially with many watched paths or nested user watches [#1074] [#1075] [#1079]
+- PERF: [inotify] update recursive walk barriers incrementally instead of rebuilding them from all watches [#1076]
+- FIX: [Windows] deliver fatal asynchronous read errors to the event handler; malformed notifications produce an `InvalidData` error and a rescan event [#1077]
+- FIX: [kqueue] report recoverable child errors while continuing recursive watches, stop additions at file descriptor limits with `ErrorKind::MaxFilesWatch`, and ignore missing directories during event-triggered scans [#703] [#455] [#596]
+- FIX: [kqueue] avoid hangs on FIFOs by skipping special files during recursive walks and rejecting explicit watches on them with `Unsupported` errors [#1058]
+- FIX: [inotify] detect ancestor symlink loops in newly added directories to avoid watching the same tree repeatedly [#1065]
+- FIX: [inotify] report a change in a directory or file that two watches share through a symlink or a hard link under the path of each watch, and watch the new subdirectories of a shared directory for every recursive watch. A rename in a shared directory is reported once for each of those watches, with the same tracker [#1072]
+- FIX: [macOS] return an error and release the callback context if FSEvents stream creation fails [#1080]
+- FIX: [macOS] release the FSEvents stream and its context when spawning the runloop thread fails [#1081]
+- FIX: [macOS] avoid leaking `CFError` objects when resolving watch paths [#1082]
+- FIX: [poll] recover a poisoned watch mutex in `watched_paths` [#1062]
+- DOCS: clarify kqueue and FSEvents event details, recursive-watch coverage, and kqueue file descriptor limits [#1062]
+
+[#261]: https://github.com/notify-rs/notify/issues/261
+[#388]: https://github.com/notify-rs/notify/issues/388
+[#455]: https://github.com/notify-rs/notify/issues/455
+[#596]: https://github.com/notify-rs/notify/issues/596
+[#703]: https://github.com/notify-rs/notify/issues/703
+[#1012]: https://github.com/notify-rs/notify/issues/1012
+[#1056]: https://github.com/notify-rs/notify/pull/1056
+[#1058]: https://github.com/notify-rs/notify/pull/1058
+[#1060]: https://github.com/notify-rs/notify/pull/1060
+[#1061]: https://github.com/notify-rs/notify/pull/1061
+[#1062]: https://github.com/notify-rs/notify/pull/1062
+[#1065]: https://github.com/notify-rs/notify/pull/1065
+[#1071]: https://github.com/notify-rs/notify/pull/1071
+[#1072]: https://github.com/notify-rs/notify/pull/1072
+[#1074]: https://github.com/notify-rs/notify/pull/1074
+[#1075]: https://github.com/notify-rs/notify/pull/1075
+[#1076]: https://github.com/notify-rs/notify/pull/1076
+[#1077]: https://github.com/notify-rs/notify/pull/1077
+[#1079]: https://github.com/notify-rs/notify/pull/1079
+[#1080]: https://github.com/notify-rs/notify/pull/1080
+[#1081]: https://github.com/notify-rs/notify/pull/1081
+[#1082]: https://github.com/notify-rs/notify/pull/1082
+
+## notify 9.0.0-rc.7 (2026-10-28)
+
+- FIX: [inotify] report newly created subdirectories found while extending a recursive watch, including nested directories created before their watches were installed; this recovery covers directories only [#727]
+- FIX: [macOS] preserve pending FSEvents across stream rebuilds when watches are added, removed, or updated in a batch [#993]
+- PERF: [macOS] keep the FSEvents stream running when rewatching an unchanged path, removing a covered watch, or applying a batch with unchanged stream roots [#1033]
+- FIX: [inotify] remove every path of a deleted directory or file that two paths share through a symlink or a hard link, so `watched_paths` no longer lists it [#1038]
+- FIX: [inotify] keep watching a directory below a deleted root that a symlink from outside the root still reaches [#1038]
+- PERF: [inotify] batch `Watcher::update_paths` operations and skip redundant metadata reads when adding non-recursive watches [#1041]
+- FIX: [Windows] finish stopping a watch before releasing its handles: release the wakeup semaphore before sending `Stop`, and close the directory handle and completion semaphore only after the pending read has completed (leaked if `CancelIo` fails) [#1051]
+- DEPS: upgrade `notify-types` to 2.2.0 [#1032]
+- DOCS: clarify WSL2 notification limitations, watching files replaced by editors, and backend behavior when watched paths are renamed, moved, or deleted [#1048] [#1053]
+
+[#727]: https://github.com/notify-rs/notify/issues/727
+[#993]: https://github.com/notify-rs/notify/issues/993
+[#1032]: https://github.com/notify-rs/notify/pull/1032
+[#1033]: https://github.com/notify-rs/notify/pull/1033
+[#1038]: https://github.com/notify-rs/notify/pull/1038
+[#1041]: https://github.com/notify-rs/notify/pull/1041
+[#1048]: https://github.com/notify-rs/notify/pull/1048
+[#1051]: https://github.com/notify-rs/notify/issues/1051
+[#1053]: https://github.com/notify-rs/notify/pull/1053
+
+## notify 9.0.0-rc.6 (2026-10-17)
+
+- FIX: [macOS] prevent intermittent hangs during rapid watch/unwatch sequences with `FsEventWatcher` [#1013]
+- FIX: [poll] return an error from `watch` when the path does not exist instead of failing silently, matching the other backends [#998]
+- FIX: [poll] detect subsecond symlink mtime changes when symlink following is disabled, with or without content comparison [#1004]
+- PERF: [macOS] avoid restarting the FSEvents stream when adding or updating a watch covered by a recursive ancestor on the same volume; document `Watcher::update_paths` for bulk registration [#988]
+- FIX: [Windows] return `Error::watch_not_found` from `unwatch` when the path is not watched instead of succeeding silently, matching the other backends [#1014]
+- PERF: [macOS] find an event's watch by hash, not by scanning [#1022]
+- FIX: [kqueue] keep a non-recursive watch non-recursive when a subdirectory is created or removed in it, and watch every new entry in a recursively watched directory, including files removed and recreated in the same batch [#1025]
+- FIX: [kqueue] register watches added before a recursive walk fails, and skip child entries that disappear during the walk [#1017]
+- FIX: [macOS] deliver FSEvents recovery notifications reported at an ancestor of a watched path as rescan events [#1021]
+- FIX: [inotify] never abandon a recursive watch, report what failed instead [#970]
+- FIX: [inotify] report the directories a recursive watch could not walk into, rather than leaving their subtrees silently unwatched [#970]
+- PERF: [inotify, kqueue] avoid scanning all watches for each entry during recursive watch registration while preserving event path representations for nested watches [#986]
+- PERF: [kqueue] watch new directory entries without rewalking the entire watched subtree [#1025]
+
+[#970]: https://github.com/notify-rs/notify/pull/970
+[#986]: https://github.com/notify-rs/notify/pull/986
+[#998]: https://github.com/notify-rs/notify/issues/998
+[#988]: https://github.com/notify-rs/notify/issues/988
+[#1004]: https://github.com/notify-rs/notify/pull/1004
+[#1013]: https://github.com/notify-rs/notify/pull/1013
+[#1014]: https://github.com/notify-rs/notify/issues/1014
+[#1017]: https://github.com/notify-rs/notify/pull/1017
+[#1021]: https://github.com/notify-rs/notify/pull/1021
+[#1022]: https://github.com/notify-rs/notify/issues/1022
+[#1025]: https://github.com/notify-rs/notify/pull/1025
+
 ## notify 9.0.0-rc.5 (2026-08-30)
 
 - CHANGE: update to edition 2024
@@ -25,6 +182,7 @@
 [#930]: https://github.com/notify-rs/notify/pull/930
 [#935]: https://github.com/notify-rs/notify/issues/935
 [#958]: https://github.com/notify-rs/notify/pull/958
+[#964]: https://github.com/notify-rs/notify/pull/964
 
 ## notify 9.0.0-rc.4 (2026-05-02)
 
@@ -61,10 +219,13 @@
 - FIX: [linux] fix a TOCTOU issue when adding a watcher [#792]
 - FIX: [linux] surface inotify `UNMOUNT` events to users and clean up affected watches [#627]
 - FIX: [macOS] remove `FSEventsPurgeEventsForDeviceUpToEventId` call [#795]
+- CHANGE: [macOS] report FSEvents root or ancestor renames, moves, and deletions with `info = "root changed"` [#769] [#785]
 
 [#627]: https://github.com/notify-rs/notify/issues/627
 [#705]: https://github.com/notify-rs/notify/pull/705
 [#767]: https://github.com/notify-rs/notify/pull/767
+[#769]: https://github.com/notify-rs/notify/pull/769
+[#785]: https://github.com/notify-rs/notify/pull/785
 [#790]: https://github.com/notify-rs/notify/pull/790
 [#792]: https://github.com/notify-rs/notify/pull/792
 [#795]: https://github.com/notify-rs/notify/pull/795
@@ -538,7 +699,7 @@ _(no changes, just a new release because the old one failed to publish properly)
 
 ## 4.0.7 (2019-01-23)
 
-- DOCS: Document unexpected behaviour around watching a tree root. [#165], [#166]
+- DOCS: Document unexpected behavior around watching a tree root. [#165], [#166]
 - DOCS: Remove v2 documentation. [`8310b2cc`]
 - TESTS: Change how tests are skipped. [`0b4c8400`]
 - DOCS: Add timetrack to Readme showcase. [#167]

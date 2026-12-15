@@ -22,27 +22,27 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: zizmorcore/zizmor-action@5f14fd08f7cf1cb1609c1e344975f152c7ee938d # v0.5.6
+      - uses: zizmorcore/zizmor-action@v0.8.1
         with:
           advanced-security: false
           annotations: true
-          version: v1.24.1
+          version: v1.32.0
 
   # Code quality checks
   quality:
     name: Quality Checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -50,8 +50,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      - name: Test event serialization
+        run: cargo test -p notify --test serialise-events --features serde --locked
+
+      - name: Test notify 6 serialization compatibility
+        run: cargo test -p notify --test serialise-events --features serde,serialization-compat-6 --locked
+
       - name: Install typos-cli
-        uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
+        uses: taiki-e/install-action@v2.90.14
         with:
           tool: typos-cli
 
@@ -59,7 +65,7 @@ jobs:
         run: typos
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
+        uses: taiki-e/install-action@v2.90.14
         with:
           tool: cargo-deny
 
@@ -67,7 +73,7 @@ jobs:
         run: cargo deny check
 
       - name: Install cargo-machete
-        uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
+        uses: taiki-e/install-action@v2.90.14
         with:
           tool: cargo-machete
 
@@ -83,7 +89,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        rust: [stable, nightly, 1.88]
+        rust: [stable, nightly, 1.91]
         include:
           # MacOS with fsevent
           - os: macos-latest
@@ -93,7 +99,7 @@ jobs:
             rust: nightly
             features: "--no-default-features --features macos_fsevent"
           - os: macos-latest
-            rust: 1.88
+            rust: 1.91
             features: "--no-default-features --features macos_fsevent"
           # MacOS with kqueue
           - os: macos-latest
@@ -103,11 +109,11 @@ jobs:
             rust: nightly
             features: "--no-default-features --features macos_kqueue"
           - os: macos-latest
-            rust: 1.88
+            rust: 1.91
             features: "--no-default-features --features macos_kqueue"
 
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -128,7 +134,7 @@ jobs:
           rustup update ${{ matrix.rust }}
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Build
         run: cargo build --verbose ${{ matrix.features }}
@@ -138,6 +144,14 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --exclude examples --verbose ${{ matrix.features }}
+
+      - name: Test kqueue file descriptor limit
+        if: runner.os == 'macOS' && matrix.rust == 'stable' && contains(matrix.features, 'macos_kqueue')
+        run: cargo test -p notify --lib --no-default-features --features macos_kqueue kqueue::tests::fd_limit_stops_watches -- --ignored --exact --test-threads=1
+
+      - name: Test FSEvents path limit
+        if: runner.os == 'macOS' && matrix.rust == 'stable' && contains(matrix.features, 'macos_fsevent')
+        run: cargo test -p notify --lib --no-default-features --features macos_fsevent fsevent::tests::root_limit -- --ignored --test-threads=1
         
       - name: Run tests with futures
         if: matrix.rust == 'stable'
@@ -155,7 +169,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rust: [stable, nightly, 1.88]
+        rust: [stable, nightly, 1.91]
         backend: [kqueue, inotify]
         include:
           - backend: kqueue
@@ -163,12 +177,12 @@ jobs:
           - backend: inotify
             release: "15.1"
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Test in FreeBSD VM
-        uses: vmactions/freebsd-vm@b84ab5559b5a1bb4b8ee2737d2506a16e1737636 # v1.4.8
+        uses: vmactions/freebsd-vm@v1.4.8
         with:
           release: ${{ matrix.release }}
           envs: "CARGO_TERM_COLOR RUST_BACKTRACE"
@@ -184,6 +198,9 @@ jobs:
             cargo build --verbose
             cargo build --examples --verbose
             cargo test --verbose
+            if [ "${{ matrix.backend }}" = "kqueue" ] && [ "${{ matrix.rust }}" = "stable" ]; then
+              cargo test -p notify --lib kqueue::tests::fd_limit_stops_watches -- --ignored --exact --test-threads=1
+            fi
 
   # Android cross-compilation
   android:
@@ -191,7 +208,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: quality
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -205,10 +222,10 @@ jobs:
           rustup target add armv7-linux-androideabi aarch64-linux-android
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
+        uses: taiki-e/install-action@v2.90.14
         with:
           tool: cargo-ndk
 
@@ -218,28 +235,60 @@ jobs:
       - name: Build for Android (arm)
         run: cargo ndk --target armv7-linux-androideabi build --verbose
 
-  # # WebAssembly System Interface (WASI)
-  # wasi:
-  #   name: WASI
-  #   runs-on: ubuntu-latest
-  #   needs: quality
-  #   steps:
-  #     - uses: actions/checkout@v4
+  # WebAssembly and WebAssembly System Interface (WASI)
+  wasm:
+    name: WebAssembly ${{ matrix.target }} - ${{ matrix.rust }}
+    runs-on: ubuntu-latest
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2]
+        rust: [stable, 1.91]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
-  #     - name: Remove rust-toolchain.toml
-  #       run: rm -f rust-toolchain.toml
+      - name: Install Rust ${{ matrix.rust }}
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal
+          rustup target add --toolchain ${{ matrix.rust }} ${{ matrix.target }}
 
-  #     - name: Install Rust
-  #       run: |
-  #       rustup override set stable
-  #       rustup update stable
-  #       rustup target wasm32-wasip2
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: wasm-${{ matrix.rust }}-${{ matrix.target }}
 
-  #     - name: Cache dependencies
-  #       uses: Swatinem/rust-cache@v2
+      # The file-id CLI requires Unix, Windows, or WASI.
+      - name: Build libraries and examples
+        run: cargo +${{ matrix.rust }} build --workspace --lib --examples --target ${{ matrix.target }} --verbose --locked
 
-  #     - name: Build for WASI
-  #       run: cargo build --target wasm32-wasip2 --verbose
+      - name: Build libraries and examples with all features
+        run: cargo +${{ matrix.rust }} build --workspace --lib --examples --all-features --target ${{ matrix.target }} --verbose --locked
 
-  #     - name: Build examples for WASI
-  #       run: cargo build --examples --target wasm32-wasip2 --verbose
+      - name: Compile unit tests
+        run: cargo +${{ matrix.rust }} test --workspace --exclude examples --lib --no-run --target ${{ matrix.target }} --verbose --locked
+
+      - name: Compile unit tests with all features
+        run: cargo +${{ matrix.rust }} test --workspace --exclude examples --lib --no-run --all-features --target ${{ matrix.target }} --verbose --locked
+
+      - name: Install Wasmtime
+        if: matrix.target != 'wasm32-unknown-unknown'
+        uses: taiki-e/install-action@v2.90.14
+        with:
+          tool: wasmtime@49.0.7
+
+      # Watchers spawn threads, which these WASI targets do not support.
+      - name: Run portable tests on WASI
+        if: matrix.target != 'wasm32-unknown-unknown'
+        env:
+          INSTA_WORKSPACE_ROOT: ${{ github.workspace }}
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir . --dir ${{ github.workspace }} --env INSTA_WORKSPACE_ROOT
+          CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime --dir . --dir ${{ github.workspace }} --env INSTA_WORKSPACE_ROOT
+        run: |
+          cargo +${{ matrix.rust }} test -p file-id --all-features --target ${{ matrix.target }} --locked -- --test-threads=1
+          cargo +${{ matrix.rust }} test -p notify-types --lib --features serde --target ${{ matrix.target }} --locked -- --test-threads=1
+          cargo +${{ matrix.rust }} test -p notify-types --lib --all-features --target ${{ matrix.target }} --locked -- --test-threads=1
+          cargo +${{ matrix.rust }} test -p notify --lib --target ${{ matrix.target }} --locked -- config:: error:: paths:: --test-threads=1
+          cargo +${{ matrix.rust }} test -p notify-debouncer-full --lib --all-features --target ${{ matrix.target }} --locked -- tests::state tests::sort_events_ties_by_path tests::recursive_mode_uses_recursive_root_for_overlapping_watches --test-threads=1

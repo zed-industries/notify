@@ -12,6 +12,7 @@ pub type Result<T> = StdResult<T, Error>;
 
 /// Error kinds
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// Generic error
     ///
@@ -31,10 +32,17 @@ pub enum ErrorKind {
     /// An invalid value was passed as runtime configuration.
     InvalidConfig(Config),
 
-    /// Can't watch (more) files, limit on the total number of inotify watches reached
+    /// A watch limit was reached: an inotify watch limit, a kqueue descriptor limit, or
+    /// the [FSEvents WatchRoot budget](crate#macos-fsevents-limit-on-watched-paths).
     MaxFilesWatch,
 
-    /// The FSEvents stream failed to start.
+    /// Starting or restarting filesystem event delivery failed without a more specific error.
+    ///
+    /// The FSEvents backend returns this when creating the stream or its stop source fails.
+    /// This kind does not indicate whether retrying will succeed.
+    WatchStartFailed,
+
+    /// The FSEvents stream was created but `FSEventStreamStart` returned `false`.
     FsEventStreamStart,
 }
 
@@ -52,9 +60,36 @@ pub struct Error {
 
     /// Relevant paths to the error, if any.
     pub paths: Vec<PathBuf>,
+
+    user_data: Option<u64>,
 }
 
 impl Error {
+    /// Returns the application-defined value associated with this error.
+    ///
+    /// Errors returned by [`crate::Watcher::watch_with`] carry the value from its configuration.
+    /// For a failed watch operation in [`crate::Watcher::update_paths`], the source error carries
+    /// that operation's value. Errors delivered to the event handler carry the reporting watch's
+    /// value, including errors encountered while installing recursive watches.
+    ///
+    /// `None` means no value was configured or the error has no specific watch or watch operation.
+    /// `Some(value)` does not guarantee that other watches are unaffected.
+    #[must_use]
+    pub fn user_data(&self) -> Option<u64> {
+        self.user_data
+    }
+
+    /// Sets [`Error::user_data`].
+    #[must_use]
+    pub fn set_user_data(self, user_data: u64) -> Self {
+        self.set_user_data_opt(Some(user_data))
+    }
+
+    pub(crate) fn set_user_data_opt(mut self, user_data: Option<u64>) -> Self {
+        self.user_data = user_data;
+        self
+    }
+
     /// Adds a path to the error.
     #[must_use]
     pub fn add_path(mut self, path: PathBuf) -> Self {
@@ -75,6 +110,7 @@ impl Error {
         Self {
             kind,
             paths: Vec::new(),
+            user_data: None,
         }
     }
 
@@ -115,7 +151,7 @@ impl Error {
     /// Creates a new "invalid config" error from the given `Config`.
     #[must_use]
     pub fn invalid_config(config: &Config) -> Self {
-        Self::new(ErrorKind::InvalidConfig(*config))
+        Self::new(ErrorKind::InvalidConfig(config.clone()))
     }
 }
 
@@ -129,6 +165,7 @@ impl fmt::Display for Error {
             ErrorKind::Io(ref err) => err.to_string(),
             ErrorKind::MaxFilesWatch => "OS file watch limit reached.".into(),
             ErrorKind::FsEventStreamStart => "Unable to start FSEvents stream.".into(),
+            ErrorKind::WatchStartFailed => "Failed to start watching.".into(),
         };
 
         if self.paths.is_empty() {
@@ -178,6 +215,7 @@ impl<T> From<std::sync::PoisonError<T>> for Error {
 /// error carries the failed operation (if known) and any remaining operations that
 /// were not attempted.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct UpdatePathsError {
     /// The original error
     pub source: Error,
@@ -194,6 +232,40 @@ pub struct UpdatePathsError {
     /// This list does not include `origin`. To retry in order, handle `origin`
     /// first (if present), then `remaining`.
     pub remaining: Vec<PathOp>,
+}
+
+impl UpdatePathsError {
+    pub(crate) fn with_origin_user_data(mut self) -> Self {
+        if let Some(PathOp::Watch(_, config)) = &self.origin {
+            self.source = self.source.set_user_data_opt(config.user_data());
+        }
+        self
+    }
+
+    /// Creates a batch update error.
+    ///
+    /// `origin` is the failed operation, if known. `remaining` contains only operations
+    /// that were not attempted and must not include `origin`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use notify::{Error, PathOp, UpdatePathsError};
+    ///
+    /// let error = UpdatePathsError::new(
+    ///     Error::watch_not_found(),
+    ///     Some(PathOp::unwatch("missing")),
+    ///     vec![PathOp::watch_recursive("next")],
+    /// );
+    /// ```
+    #[must_use]
+    pub fn new(source: Error, origin: Option<PathOp>, remaining: Vec<PathOp>) -> Self {
+        Self {
+            source,
+            origin,
+            remaining,
+        }
+    }
 }
 
 impl fmt::Display for UpdatePathsError {
@@ -227,6 +299,102 @@ impl IntoIterator for UpdatePathsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn user_data_preserves_error_details() {
+        let error = Error::io(io::Error::from_raw_os_error(1)).add_path("watched".into());
+        let display = error.to_string();
+        assert_eq!(error.user_data(), None);
+        for value in [0, u64::MAX] {
+            let error = Error::io(io::Error::from_raw_os_error(1))
+                .add_path("watched".into())
+                .set_user_data(value);
+            assert_eq!(error.user_data(), Some(value));
+            assert_eq!(error.to_string(), display);
+            assert!(matches!(&error.kind, ErrorKind::Io(err) if err.raw_os_error() == Some(1)));
+            assert!(format!("{error:?}").contains(&format!("user_data: Some({value})")));
+        }
+    }
+
+    #[test]
+    fn default_watch_with_replaces_the_inner_error_value() {
+        use crate::{EventHandler, RecursiveMode, WatchPathConfig, Watcher, WatcherKind};
+
+        struct FailingWatcher;
+        impl Watcher for FailingWatcher {
+            fn new<F: EventHandler>(_: F, _: Config) -> Result<Self> {
+                Ok(Self)
+            }
+
+            fn watch(&mut self, _: &Path, _: RecursiveMode) -> Result<()> {
+                Err(Error::path_not_found().set_user_data(42))
+            }
+
+            fn unwatch(&mut self, _: &Path) -> Result<()> {
+                unreachable!()
+            }
+
+            fn kind() -> WatcherKind {
+                WatcherKind::NullWatcher
+            }
+        }
+
+        for value in [None, Some(0), Some(u64::MAX)] {
+            let mut config = WatchPathConfig::new(RecursiveMode::Recursive);
+            if let Some(value) = value {
+                config = config.with_user_data(value);
+            }
+            let error = FailingWatcher
+                .watch_with(Path::new("missing"), config)
+                .unwrap_err();
+            assert_eq!(error.user_data(), value);
+        }
+    }
+
+    #[test]
+    fn batch_errors_use_the_failed_watch_configuration() {
+        use crate::{RecursiveMode, WatchPathConfig};
+
+        for value in [None, Some(0), Some(u64::MAX)] {
+            let mut config = WatchPathConfig::new(RecursiveMode::Recursive);
+            if let Some(value) = value {
+                config = config.with_user_data(value);
+            }
+            let error = crate::update_paths(
+                vec![
+                    PathOp::Watch("failed".into(), config),
+                    PathOp::watch_recursive("remaining"),
+                ],
+                |op| Err((op, Error::path_not_found().set_user_data(42))),
+            )
+            .unwrap_err();
+            assert_eq!(error.source.user_data(), value);
+            assert!(
+                matches!(&error.origin, Some(PathOp::Watch(path, _)) if path == Path::new("failed"))
+            );
+            assert_eq!(error.remaining.len(), 1);
+            assert_eq!(error.remaining[0].as_path(), Path::new("remaining"));
+            assert_eq!(Error::from(error).user_data(), value);
+        }
+    }
+
+    #[test]
+    fn batch_errors_without_a_watch_operation_preserve_the_source() {
+        for origin in [None, Some(PathOp::unwatch("missing"))] {
+            let error = UpdatePathsError::new(Error::watch_not_found(), origin, Vec::new())
+                .with_origin_user_data();
+            assert_eq!(error.source.user_data(), None);
+
+            let error = UpdatePathsError::new(
+                Error::generic("already attributed").set_user_data(42),
+                error.origin,
+                Vec::new(),
+            )
+            .with_origin_user_data();
+            assert_eq!(error.source.user_data(), Some(42));
+        }
+    }
 
     #[test]
     fn display_formatted_errors() {
@@ -237,6 +405,11 @@ mod tests {
         assert_eq!(
             expected,
             format!("{}", Error::io(io::Error::other(expected)))
+        );
+
+        assert_eq!(
+            "Failed to start watching.",
+            Error::new(ErrorKind::WatchStartFailed).to_string()
         );
     }
 

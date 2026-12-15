@@ -8,7 +8,26 @@
 //!
 //! For more information see the [FSEvents API reference][ref].
 //!
-//! TODO: document event translation
+//! # Event translation
+//!
+//! A single FSEvents notification can contain several flags and produce multiple [`Event`]s.
+//! Creation and removal flags map to [`EventKind::Create`] and [`EventKind::Remove`], using
+//! file or directory kinds when FSEvents supplies that information. Content changes map to
+//! [`DataChange::Content`]; metadata flags map to [`MetadataKind::Any`],
+//! [`MetadataKind::Ownership`], [`MetadataKind::Extended`], or [`MetadataKind::Other`]
+//! (Finder information).
+//!
+//! Renames use [`RenameMode::Any`], since FSEvents does not pair the old and new paths.
+//! A root-change notification carries `info = "root changed"` and is translated as a removal
+//! when the removal flag is set, or as [`RenameMode::From`] when only the rename flag is set.
+//! Without either hint, it is reported as [`RemoveKind::Any`]. Mount and unmount notifications
+//! become [`CreateKind::Other`] and [`RemoveKind::Other`], both with `info = "mount"`.
+//!
+//! `MustScanSubDirs` produces an [`EventKind::Other`] event with [`Flag::Rescan`]. When supplied,
+//! the reason is preserved as `info = "rescan: user dropped"` or `"rescan: kernel dropped"`.
+//! Historical-completion notifications (`HistoryDone`) are ignored.
+//! Clone flags add `info = "is: clone"` unless the event already has an information attribute;
+//! events marked as originating in this process carry its process ID.
 //!
 //! [ref]: https://developer.apple.com/library/mac/documentation/Darwin/Reference/FSEvents_Ref/
 
@@ -16,84 +35,106 @@
 
 use crate::paths::{absolute_path, reported_path};
 use crate::{
-    Config, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result, Sender, Watcher,
-    unbounded,
+    Config, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result, Sender,
+    WatchedPath, Watcher, unbounded,
 };
 use crate::{PathOp, event::*};
 use objc2_core_foundation as cf;
 use objc2_core_services as fs;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, OsStr};
 use std::fmt;
+use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 bitflags::bitflags! {
-  #[repr(C)]
-  #[derive(Debug)]
-  struct StreamFlags: u32 {
-    const NONE = fs::kFSEventStreamEventFlagNone;
-    const MUST_SCAN_SUBDIRS = fs::kFSEventStreamEventFlagMustScanSubDirs;
-    const USER_DROPPED = fs::kFSEventStreamEventFlagUserDropped;
-    const KERNEL_DROPPED = fs::kFSEventStreamEventFlagKernelDropped;
-    const IDS_WRAPPED = fs::kFSEventStreamEventFlagEventIdsWrapped;
-    const HISTORY_DONE = fs::kFSEventStreamEventFlagHistoryDone;
-    const ROOT_CHANGED = fs::kFSEventStreamEventFlagRootChanged;
-    const MOUNT = fs::kFSEventStreamEventFlagMount;
-    const UNMOUNT = fs::kFSEventStreamEventFlagUnmount;
-    const ITEM_CREATED = fs::kFSEventStreamEventFlagItemCreated;
-    const ITEM_REMOVED = fs::kFSEventStreamEventFlagItemRemoved;
-    const INODE_META_MOD = fs::kFSEventStreamEventFlagItemInodeMetaMod;
-    const ITEM_RENAMED = fs::kFSEventStreamEventFlagItemRenamed;
-    const ITEM_MODIFIED = fs::kFSEventStreamEventFlagItemModified;
-    const FINDER_INFO_MOD = fs::kFSEventStreamEventFlagItemFinderInfoMod;
-    const ITEM_CHANGE_OWNER = fs::kFSEventStreamEventFlagItemChangeOwner;
-    const ITEM_XATTR_MOD = fs::kFSEventStreamEventFlagItemXattrMod;
-    const IS_FILE = fs::kFSEventStreamEventFlagItemIsFile;
-    const IS_DIR = fs::kFSEventStreamEventFlagItemIsDir;
-    const IS_SYMLINK = fs::kFSEventStreamEventFlagItemIsSymlink;
-    const OWN_EVENT = fs::kFSEventStreamEventFlagOwnEvent;
-    const IS_HARDLINK = fs::kFSEventStreamEventFlagItemIsHardlink;
-    const IS_LAST_HARDLINK = fs::kFSEventStreamEventFlagItemIsLastHardlink;
-    const ITEM_CLONED = fs::kFSEventStreamEventFlagItemCloned;
-  }
+    #[repr(C)]
+    #[derive(Debug)]
+    struct StreamFlags: u32 {
+        const NONE = fs::kFSEventStreamEventFlagNone;
+        const MUST_SCAN_SUBDIRS = fs::kFSEventStreamEventFlagMustScanSubDirs;
+        const USER_DROPPED = fs::kFSEventStreamEventFlagUserDropped;
+        const KERNEL_DROPPED = fs::kFSEventStreamEventFlagKernelDropped;
+        const IDS_WRAPPED = fs::kFSEventStreamEventFlagEventIdsWrapped;
+        const HISTORY_DONE = fs::kFSEventStreamEventFlagHistoryDone;
+        const ROOT_CHANGED = fs::kFSEventStreamEventFlagRootChanged;
+        const MOUNT = fs::kFSEventStreamEventFlagMount;
+        const UNMOUNT = fs::kFSEventStreamEventFlagUnmount;
+        const ITEM_CREATED = fs::kFSEventStreamEventFlagItemCreated;
+        const ITEM_REMOVED = fs::kFSEventStreamEventFlagItemRemoved;
+        const INODE_META_MOD = fs::kFSEventStreamEventFlagItemInodeMetaMod;
+        const ITEM_RENAMED = fs::kFSEventStreamEventFlagItemRenamed;
+        const ITEM_MODIFIED = fs::kFSEventStreamEventFlagItemModified;
+        const FINDER_INFO_MOD = fs::kFSEventStreamEventFlagItemFinderInfoMod;
+        const ITEM_CHANGE_OWNER = fs::kFSEventStreamEventFlagItemChangeOwner;
+        const ITEM_XATTR_MOD = fs::kFSEventStreamEventFlagItemXattrMod;
+        const IS_FILE = fs::kFSEventStreamEventFlagItemIsFile;
+        const IS_DIR = fs::kFSEventStreamEventFlagItemIsDir;
+        const IS_SYMLINK = fs::kFSEventStreamEventFlagItemIsSymlink;
+        const OWN_EVENT = fs::kFSEventStreamEventFlagOwnEvent;
+        const IS_HARDLINK = fs::kFSEventStreamEventFlagItemIsHardlink;
+        const IS_LAST_HARDLINK = fs::kFSEventStreamEventFlagItemIsLastHardlink;
+        const ITEM_CLONED = fs::kFSEventStreamEventFlagItemCloned;
+    }
 }
+
+// How long one `CFRunLoopRunInMode` call may run; the run loop thread is stopped through
+// `RunLoopHandle::stop_source`, so this never ends a wait on its own. Same as `CFRunLoopRun`.
+const RUNLOOP_RUN_SECONDS: cf::CFTimeInterval = 1.0e10;
+
+// How many times a runloop thread's wait has ended on that timeout.
+#[cfg(test)]
+static RUNLOOP_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 
 /// FSEvents-based `Watcher` implementation
 pub struct FsEventWatcher {
-    since_when: fs::FSEventStreamEventId,
+    since_when: Option<fs::FSEventStreamEventId>,
     latency: cf::CFTimeInterval,
     flags: fs::FSEventStreamCreateFlags,
+    #[cfg(test)]
+    start_stream: unsafe extern "C-unwind" fn(fs::FSEventStreamRef) -> bool,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     runloop: Option<RunLoopHandle>,
     watches: HashMap<PathBuf, WatchEntry>,
+    // Mirrors `watches` for subtree lookups; paths sort by component.
+    watch_paths: BTreeSet<PathBuf>,
     event_kinds: EventKindMask,
+    // Kept across stream replacements and dropped after the final stream is released.
+    path_reservation: FseventsPathReservation,
 }
 
-// `cf_path` is kept out of `WatchInfo` because `WatchInfo` is cloned into the stream
+// `cf_path` is kept out of `WatchInfo` because `WatchInfo` is shared with the stream
 // context, which must stay `Send + Sync`.
 #[derive(Debug)]
 struct WatchEntry {
     info: WatchInfo,
     cf_path: cf::CFRetained<cf::CFString>,
     device: u64,
+    inode: u64,
 }
 
 #[derive(Clone, Debug)]
 struct WatchInfo {
     is_recursive: bool,
     reported_path: PathBuf,
+    user_data: Option<u64>,
+    // Exclusive lower bound for events at this path and its direct children.
+    since: fs::FSEventStreamEventId,
+    // Bound for deeper descendants; reset when enabling recursion.
+    deep_since: fs::FSEventStreamEventId,
 }
 
 // FSEvents applies the path limit across live streams, so all watcher instances
 // in this process must share the same count.
 static ACTIVE_FSEVENTS_PATHS: AtomicUsize = AtomicUsize::new(0);
 
+/// One watcher's share of the paths counted in [`ACTIVE_FSEVENTS_PATHS`].
 #[derive(Debug)]
 struct FseventsPathReservation {
     active_paths: &'static AtomicUsize,
@@ -101,38 +142,80 @@ struct FseventsPathReservation {
 }
 
 impl FseventsPathReservation {
-    fn acquire(
-        active_paths: &'static AtomicUsize,
-        path_count: usize,
-        budget: usize,
-    ) -> std::result::Result<Self, usize> {
-        active_paths
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active_path_count| {
-                active_path_count
-                    .checked_add(path_count)
-                    .filter(|&combined_path_count| combined_path_count <= budget)
-            })
-            .map(|_| Self {
-                active_paths,
-                path_count,
-            })
+    fn new(active_paths: &'static AtomicUsize) -> Self {
+        Self {
+            active_paths,
+            path_count: 0,
+        }
+    }
+
+    /// Keeps the existing reservation and reserves any additional replacement roots.
+    /// Checks the replacement plus other watchers against `budget`; on failure, returns
+    /// the current process-wide count without changing the reservation.
+    fn reserve(&mut self, path_count: usize, budget: usize) -> std::result::Result<(), usize> {
+        let held = self.path_count;
+        #[allow(deprecated, reason = "try_update requires Rust 1.95; our MSRV is 1.91")]
+        self.active_paths.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |active_path_count| {
+                // Counted without the surplus over `path_count`: the budget may have
+                // dropped below what is held since that was reserved.
+                let combined_path_count = (active_path_count - held).checked_add(path_count)?;
+                (combined_path_count <= budget)
+                    .then_some(active_path_count.max(combined_path_count))
+            },
+        )?;
+        self.path_count = held.max(path_count);
+        Ok(())
+    }
+
+    /// Gives back whatever is held beyond `path_count`.
+    fn shrink_to(&mut self, path_count: usize) {
+        let surplus = self.path_count.saturating_sub(path_count);
+        let previous = self.active_paths.fetch_sub(surplus, Ordering::Relaxed);
+        debug_assert!(previous >= surplus);
+        self.path_count -= surplus;
     }
 }
 
 impl Drop for FseventsPathReservation {
     fn drop(&mut self) {
-        let previous = self
-            .active_paths
-            .fetch_sub(self.path_count, Ordering::Relaxed);
-        debug_assert!(previous >= self.path_count);
+        self.shrink_to(0);
     }
 }
 
 #[derive(Debug)]
 struct RunLoopHandle {
     runloop: cf::CFRetained<cf::CFRunLoop>,
+    // Signaled by `stop()`; its `perform` stops the run loop from inside it (see
+    // `stop_current_runloop`).
     stop_source: cf::CFRetained<cf::CFRunLoopSource>,
-    thread_handle: thread::JoinHandle<()>,
+    stop_flag: Arc<AtomicBool>,
+    thread_handle: thread::JoinHandle<fs::FSEventStreamEventId>,
+    recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
+    /// The event ID the stream was created to start from.
+    #[cfg(test)]
+    since_when: fs::FSEventStreamEventId,
+}
+
+impl RunLoopHandle {
+    fn stop(self) -> fs::FSEventStreamEventId {
+        // A signaled source also stops a runloop that has yet to enter its wait.
+        self.stop_flag.store(true, Ordering::Release);
+        self.stop_source.signal();
+        self.runloop.stop();
+        self.runloop.wake_up();
+        self.thread_handle.join().expect("thread to shut down")
+    }
+}
+
+/// The stop source's `perform`: stops the runloop it is performed on, which is the watcher's
+/// runloop thread.
+unsafe extern "C-unwind" fn stop_current_runloop(_info: *mut std::ffi::c_void) {
+    if let Some(runloop) = cf::CFRunLoop::current() {
+        runloop.stop();
+    }
 }
 
 impl fmt::Debug for FsEventWatcher {
@@ -188,16 +271,7 @@ fn translated_event_count(flags: &StreamFlags, precise: bool) -> usize {
 }
 
 fn translate_flags_with(flags: StreamFlags, precise: bool, mut emit: impl FnMut(Event)) {
-    // «Denotes a sentinel event sent to mark the end of the "historical" events
-    // sent as a result of specifying a `sinceWhen` value in the FSEvents.Create
-    // call that created this event stream. After invoking the client's callback
-    // with all the "historical" events that occurred before now, the client's
-    // callback will be invoked with an event where the HistoryDone flag is set.
-    // The client should ignore the path supplied in this callback.»
-    // — https://www.mbsplugins.eu/FSEventsNextEvent.shtml
-    //
-    // As a result, we just stop processing here and return an empty vec, which
-    // will ignore this completely and not emit any Events whatsoever.
+    // HistoryDone marks the end of replay and carries no filesystem change.
     if flags.contains(StreamFlags::HISTORY_DONE) {
         return;
     }
@@ -363,8 +437,9 @@ fn translate_flags_with(flags: StreamFlags, precise: bool, mut emit: impl FnMut(
 
 struct StreamContextInfo {
     event_handler: Arc<Mutex<dyn EventHandler>>,
-    recursive_info: HashMap<PathBuf, WatchInfo>,
+    recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
     event_kinds: EventKindMask,
+    stop_flag: Arc<AtomicBool>,
 }
 
 // Free the context when the stream created by `FSEventStreamCreate` is released.
@@ -382,14 +457,6 @@ unsafe extern "C-unwind" fn release_context(info: *const libc::c_void) {
     }
 }
 
-// Runs on the watcher thread, inside the running runloop, where
-// `CFRunLoopStop` is guaranteed to take effect.
-unsafe extern "C-unwind" fn stop_runloop_perform(_info: *mut std::ffi::c_void) {
-    if let Some(runloop) = cf::CFRunLoop::current() {
-        runloop.stop();
-    }
-}
-
 impl FsEventWatcher {
     fn from_event_handler(
         event_handler: Arc<Mutex<dyn EventHandler>>,
@@ -397,57 +464,206 @@ impl FsEventWatcher {
         latency: cf::CFTimeInterval,
     ) -> Result<Self> {
         Ok(FsEventWatcher {
-            since_when: fs::kFSEventStreamEventIdSinceNow,
+            since_when: None,
             latency,
+            #[cfg(test)]
+            start_stream: fs::FSEventStreamStart,
+            // WatchRoot keeps descriptors open on the ancestors of every stream root.
             flags: fs::kFSEventStreamCreateFlagFileEvents | fs::kFSEventStreamCreateFlagNoDefer,
             event_handler,
             runloop: None,
             watches: HashMap::new(),
+            watch_paths: BTreeSet::new(),
             event_kinds,
+            path_reservation: FseventsPathReservation::new(&ACTIVE_FSEVENTS_PATHS),
         })
     }
 
-    fn watch_inner(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
-        let result = self.append_path(path, recursive_mode);
-        self.restart()?;
-        result
+    fn watch_inner(&mut self, path: &Path, config: crate::WatchPathConfig) -> Result<()> {
+        let (canonical_path, previous) = self.append_path(path, config)?;
+        let entry = &self.watches[&canonical_path];
+        let unchanged = previous.as_ref().is_some_and(|previous| {
+            previous.device == entry.device
+                && previous.inode == entry.inode
+                && previous.info.is_recursive == entry.info.is_recursive
+        });
+        if (unchanged || self.is_covered(&canonical_path, entry.device))
+            && let Some(runloop) = &self.runloop
+        {
+            // The stream already delivers these events. Update the callback's path
+            // representation and recursive mode without rebuilding the stream.
+            runloop
+                .recursive_info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(canonical_path, entry.info.clone());
+            return Ok(());
+        }
+
+        self.reserve_roots(self.stream_roots().count())
+            .map_err(|err| err.add_path(path.into()))
+            .and_then(|()| self.restart())
+            .inspect_err(|_| {
+                self.set_watch(canonical_path, previous);
+            })
     }
 
     fn unwatch_inner(&mut self, path: &Path) -> Result<()> {
-        let result = self.remove_path(path);
-        self.restart()?;
-        result
+        let (canonical_path, entry) = self.remove_path(path)?;
+        if self.is_covered(&canonical_path, entry.device)
+            && let Some(runloop) = &self.runloop
+        {
+            runloop
+                .recursive_info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&canonical_path);
+            return Ok(());
+        }
+
+        // Without a recursive watch, the watches it covered become stream roots.
+        self.reserve_roots(self.stream_roots().count())
+            .map_err(|err| err.add_path(path.into()))
+            .and_then(|()| self.restart())
+            .inspect_err(|_| {
+                self.set_watch(canonical_path, Some(entry));
+            })
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "Match Watcher::update_paths without boxing its public batch error"
+    )]
     fn update_paths_inner(
         &mut self,
         ops: Vec<crate::PathOp>,
     ) -> crate::StdResult<(), crate::UpdatePathsError> {
-        let result = crate::update_paths(ops, |op| match op {
-            crate::PathOp::Watch(path, config) => self
-                .append_path(&path, config.recursive_mode())
-                .map_err(|e| (PathOp::Watch(path, config), e)),
-            crate::PathOp::Unwatch(path) => self
-                .remove_path(&path)
-                .map_err(|e| (PathOp::Unwatch(path), e)),
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let previous_roots: HashMap<_, _> = self
+            .stream_roots()
+            .map(|(path, entry)| (path.clone(), (entry.device, entry.inode)))
+            .collect();
+        let mut roots = previous_roots.len();
+        let mut applied = Vec::new();
+
+        let result = crate::update_paths(ops, |op| {
+            let change = match &op {
+                PathOp::Watch(path, config) => self
+                    .watch_entry(path, config.clone())
+                    .map(|(canonical_path, entry)| (canonical_path, Some(entry))),
+                PathOp::Unwatch(path) => self
+                    .watched_path(path)
+                    .map(|canonical_path| (canonical_path, None)),
+            };
+            let (canonical_path, entry) = match change {
+                Ok(change) => change,
+                Err(err) => return Err((op, err)),
+            };
+
+            // Only this path's subtree can gain or lose roots. Include descendants
+            // when its recursive coverage changes.
+            let covers = |entry: Option<&WatchEntry>| {
+                entry
+                    .filter(|entry| {
+                        entry.info.is_recursive && !self.is_covered(&canonical_path, entry.device)
+                    })
+                    .map(|entry| entry.device)
+            };
+            let nested = covers(self.watches.get(&canonical_path)) != covers(entry.as_ref());
+            let before = self.roots_at(&canonical_path, nested);
+            let previous = self.set_watch(canonical_path.clone(), entry);
+            let after = self.roots_at(&canonical_path, nested);
+            if let Err(err) = self.reserve_roots(roots + after - before) {
+                self.set_watch(canonical_path, previous);
+                let err = err.add_path(op.as_path().into());
+                return Err((op, err));
+            }
+            applied.push((canonical_path, previous));
+            roots = roots + after - before;
+            Ok(())
         });
 
+        let root_count = self.stream_roots().count();
+        debug_assert_eq!(roots, root_count);
+        let roots_unchanged = root_count == previous_roots.len()
+            && self.stream_roots().all(|(path, entry)| {
+                previous_roots.get(path) == Some(&(entry.device, entry.inode))
+            });
+        if roots_unchanged && let Some(runloop) = &self.runloop {
+            *runloop
+                .recursive_info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = self
+                .watches
+                .iter()
+                .map(|(path, entry)| (path.clone(), entry.info.clone()))
+                .collect();
+            // Operations that cancelled out may have reserved more than the stream uses.
+            self.path_reservation.shrink_to(previous_roots.len());
+            return result;
+        }
+
         match self.restart() {
-            Err(run_error) => match result {
-                Ok(()) => Err(crate::UpdatePathsError {
-                    source: run_error,
-                    origin: None,
-                    remaining: Default::default(),
-                }),
-                Err(path_op_error) => {
-                    log::error!(
-                        "Unable to run fsevents watcher after updating paths error: {run_error:?}"
-                    );
-                    Err(path_op_error)
+            Err(run_error) => {
+                // The default stream still watches the previous registrations. Restore
+                // them in reverse order since a batch may change a path more than once.
+                for (path, entry) in applied.into_iter().rev() {
+                    self.set_watch(path, entry);
                 }
-            },
+                let remaining = result.err().map(|err| err.remaining).unwrap_or_default();
+                Err(crate::UpdatePathsError::new(run_error, None, remaining))
+            }
             Ok(()) => result,
         }
+    }
+
+    /// Reserves replacement roots while retaining the running stream's reservation.
+    fn reserve_roots(&mut self, roots: usize) -> Result<()> {
+        // Only WatchRoot streams hold descriptors for the ancestors of each root.
+        if self.flags & fs::kFSEventStreamCreateFlagWatchRoot == 0 {
+            return Ok(());
+        }
+        // Over roughly RLIMIT_NOFILE/10 paths across all live streams, FSEvents
+        // closes fd 0, which this process owns. The corruption then surfaces as
+        // EBADF on unrelated files.
+        let budget = fsevents_path_budget().unwrap_or(usize::MAX);
+        self.path_reservation
+            .reserve(roots, budget)
+            .map_err(|active_path_count| {
+                log::error!(
+                    "refusing to watch {roots} FSEvents paths: {active_path_count} are active in \
+                     this process and the safe limit is {budget}. Raise RLIMIT_NOFILE, watch \
+                     fewer paths, or use macos_kqueue."
+                );
+                Error::new(ErrorKind::MaxFilesWatch)
+            })
+    }
+
+    /// Replaces the stream after the caller has reserved its new roots.
+    fn restart(&mut self) -> Result<()> {
+        // Overlapping WatchRoot streams would consume two sets of descriptors.
+        // For that mode, stop first and resume from the old stream's event ID.
+        if self.flags & fs::kFSEventStreamCreateFlagWatchRoot != 0 {
+            self.stop();
+        }
+        let previous = self.runloop.take();
+        let result = self.run();
+        if result.is_err() {
+            self.runloop = previous;
+        } else if let Some(previous) = previous {
+            // The replacement started live. Retire the old stream only after startup
+            // succeeds so a failed replacement leaves its event delivery intact.
+            previous.stop();
+        }
+        let roots = if self.is_running() {
+            self.stream_roots().count()
+        } else {
+            0
+        };
+        self.path_reservation.shrink_to(roots);
+        result
     }
 
     #[inline]
@@ -455,65 +671,22 @@ impl FsEventWatcher {
         self.runloop.is_some()
     }
 
-    // Replace the running stream (if any) with one watching the current path
-    // set. The new stream is started before the old one is stopped, so that a
-    // stream is watching at every moment: events firing inside a stop-then-start
-    // window would be silently dropped for every watched path, not just the one
-    // being (un)watched. An event can be delivered through both streams during
-    // the swap; duplicates are fine, losses are not. Resuming the new stream
-    // from an older event id was tried and made things worse: historical replay
-    // stalls live delivery. If the new stream fails to start, the old one is
-    // kept running so the previous path set keeps delivering events.
-    fn restart(&mut self) -> Result<()> {
-        let old_runloop = self.runloop.take();
-        let result = self.run();
-        match &result {
-            Ok(()) => {
-                if let Some(handle) = old_runloop {
-                    Self::stop_handle(handle);
-                }
-            }
-            Err(_) => {
-                debug_assert!(self.runloop.is_none());
-                self.runloop = old_runloop;
-            }
-        }
-        result
-    }
-
     fn stop(&mut self) {
-        if !self.is_running() {
-            return;
-        }
-
         if let Some(handle) = self.runloop.take() {
-            Self::stop_handle(handle);
+            self.since_when = Some(handle.stop());
         }
     }
 
-    fn stop_handle(handle: RunLoopHandle) {
-        let RunLoopHandle {
-            runloop,
-            stop_source,
-            thread_handle,
-        } = handle;
-        {
-            // Calling `CFRunLoopStop` directly here would race: it only takes effect
-            // while the runloop is actually running, so a stop landing in the window
-            // before the watcher thread enters `CFRunLoopRun` would be lost and the
-            // `join` below would deadlock. Signaling a runloop source instead is
-            // sticky: the signal stays pending until the loop runs, and the source's
-            // `perform` callback then stops the loop from the inside, where the stop
-            // cannot be lost. The wake-up covers the case where the loop is already
-            // asleep.
-            stop_source.signal();
-            runloop.wake_up();
-            // Wait for the thread to shut down.
-            thread_handle.join().expect("thread to shut down");
-        }
+    fn remove_path(&mut self, path: &Path) -> Result<(PathBuf, WatchEntry)> {
+        let path = self.watched_path(path)?;
+        let entry = self.set_watch(path.clone(), None);
+        entry
+            .map(|entry| (path, entry))
+            .ok_or_else(Error::watch_not_found)
     }
 
-    fn remove_path(&mut self, path: &Path) -> Result<()> {
+    /// The path that the watch on `path` is registered under.
+    fn watched_path(&self, path: &Path) -> Result<PathBuf> {
         let p = path
             .canonicalize()
             .ok()
@@ -526,104 +699,180 @@ impl FsEventWatcher {
             .or_else(|| absolute_path(path).ok())
             .unwrap_or_else(|| path.to_owned());
 
-        match self.watches.remove(&p) {
-            Some(_) => Ok(()),
-            None => Err(Error::watch_not_found()),
+        if self.watches.contains_key(&p) {
+            Ok(p)
+        } else {
+            Err(Error::watch_not_found())
         }
     }
 
+    fn append_path(
+        &mut self,
+        path: &Path,
+        config: crate::WatchPathConfig,
+    ) -> Result<(PathBuf, Option<WatchEntry>)> {
+        let (canonical_path, entry) = self.watch_entry(path, config)?;
+        let previous = self.set_watch(canonical_path.clone(), Some(entry));
+        Ok((canonical_path, previous))
+    }
+
+    /// Prepares a watch entry without changing registrations.
     // https://github.com/thibaudgg/rb-fsevent/blob/master/ext/fsevent_watch/main.c
-    fn append_path(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
+    fn watch_entry(
+        &self,
+        path: &Path,
+        config: crate::WatchPathConfig,
+    ) -> Result<(PathBuf, WatchEntry)> {
         if !path.exists() {
             return Err(Error::path_not_found().add_path(path.into()));
         }
         let canonical_path = path.to_path_buf().canonicalize()?;
-        let mut err: *mut cf::CFError = ptr::null_mut();
-        let Some(cf_path) = (unsafe { path_to_cfstring_ref(&canonical_path, &mut err) }) else {
-            if let Some(err) = NonNull::new(err) {
-                let _ = unsafe { cf::CFRetained::from_raw(err) };
-            }
+        let Some(cf_path) = path_to_cfstring_ref(&canonical_path) else {
             // Most likely the directory was deleted, or permissions changed,
             // while the above code was running.
             return Err(Error::path_not_found().add_path(path.into()));
         };
 
-        let device = std::fs::metadata(&canonical_path)?.dev();
+        let metadata = std::fs::metadata(&canonical_path)?;
+        let (device, inode) = (metadata.dev(), metadata.ino());
 
-        self.watches.insert(
-            canonical_path,
-            WatchEntry {
-                info: WatchInfo {
-                    is_recursive: recursive_mode.is_recursive(),
-                    reported_path: path.to_path_buf(),
-                },
-                cf_path,
-                device,
+        // Keep queued events when rewatching the same target; only newly added
+        // recursive coverage starts at the current ID.
+        let is_recursive = config.recursive_mode().is_recursive();
+        let now = || unsafe { fs::FSEventsGetCurrentEventId() };
+        let previous = self
+            .watches
+            .get(&canonical_path)
+            .filter(|previous| previous.device == device && previous.inode == inode)
+            .map(|previous| &previous.info);
+        let (since, deep_since) = match previous {
+            Some(previous) if previous.is_recursive || !is_recursive => {
+                (previous.since, previous.deep_since)
+            }
+            Some(previous) => (previous.since, now()),
+            None => {
+                let now = now();
+                (now, now)
+            }
+        };
+
+        let entry = WatchEntry {
+            info: WatchInfo {
+                is_recursive,
+                reported_path: path.to_path_buf(),
+                user_data: config.user_data(),
+                since,
+                deep_since,
             },
-        );
-        Ok(())
+            cf_path,
+            device,
+            inode,
+        };
+        Ok((canonical_path, entry))
+    }
+
+    /// Updates the watch map and path index, returning the previous entry.
+    fn set_watch(&mut self, path: PathBuf, entry: Option<WatchEntry>) -> Option<WatchEntry> {
+        match entry {
+            Some(entry) => {
+                self.watch_paths.insert(path.clone());
+                self.watches.insert(path, entry)
+            }
+            None => {
+                self.watch_paths.remove(&path);
+                self.watches.remove(&path)
+            }
+        }
+    }
+
+    /// Counts roots at `path`, including descendants only when `nested` is set.
+    fn roots_at(&self, path: &Path, nested: bool) -> usize {
+        self.watch_paths
+            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+            .take_while(|watched| {
+                if nested {
+                    watched.starts_with(path)
+                } else {
+                    watched.as_path() == path
+                }
+            })
+            .filter(|watched| !self.is_covered(watched, self.watches[*watched].device))
+            .count()
     }
 
     // A recursive watch covers nested watches on the same volume. Non-recursive
     // ancestors may filter out deeper events, and FSEvents may not cross mounts.
+    fn is_covered(&self, path: &Path, device: u64) -> bool {
+        path.ancestors().skip(1).any(|ancestor| {
+            self.watches
+                .get(ancestor)
+                .is_some_and(|covering| covering.info.is_recursive && covering.device == device)
+        })
+    }
+
+    fn stream_roots(&self) -> impl Iterator<Item = (&PathBuf, &WatchEntry)> {
+        self.watches
+            .iter()
+            .filter(|(path, entry)| !self.is_covered(path, entry.device))
+    }
+
     fn stream_paths(&self) -> cf::CFRetained<cf::CFMutableArray<cf::CFString>> {
         let paths: cf::CFRetained<cf::CFMutableArray<cf::CFString>> = cf::CFMutableArray::empty();
-        for (path, entry) in &self.watches {
-            let covered = path.ancestors().skip(1).any(|ancestor| {
-                self.watches.get(ancestor).is_some_and(|covering| {
-                    covering.info.is_recursive && covering.device == entry.device
-                })
-            });
-            if !covered {
-                paths.append(&entry.cf_path);
-            }
+        for (_, entry) in self.stream_roots() {
+            paths.append(&entry.cf_path);
         }
         paths
     }
 
     fn run(&mut self) -> Result<()> {
+        #[cfg(test)]
+        let start_stream = self.start_stream;
+        #[cfg(not(test))]
+        let start_stream = fs::FSEventStreamStart;
         let stream_paths = self.stream_paths();
         if stream_paths.is_empty() {
+            self.since_when = None;
             return Ok(());
         }
 
-        // Over roughly RLIMIT_NOFILE/10 paths across all live streams, FSEvents
-        // closes fd 0, which this process owns. The corruption then surfaces as
-        // EBADF on unrelated files. It only happens with `WatchRoot`, which is
-        // what makes a stream hold a descriptor per ancestor of every path;
-        // without the flag a stream holds no descriptors per path at all.
-        let path_count = stream_paths.iter().count();
-        let budget = if self.flags & fs::kFSEventStreamCreateFlagWatchRoot != 0 {
-            fsevents_path_budget().unwrap_or(usize::MAX)
-        } else {
-            usize::MAX
-        };
-        let path_reservation =
-            match FseventsPathReservation::acquire(&ACTIVE_FSEVENTS_PATHS, path_count, budget) {
-                Ok(reservation) => reservation,
-                Err(active_path_count) => {
-                    let combined_path_count = active_path_count.saturating_add(path_count);
-                    log::error!(
-                        "refusing FSEvents stream: {combined_path_count} active paths exceed the \
-                         safe limit of {budget}. Raise RLIMIT_NOFILE, watch fewer paths, or use \
-                         macos_kqueue."
-                    );
-                    return Err(Error::new(ErrorKind::MaxFilesWatch));
-                }
-            };
+        // Already held unless an earlier stream failed to start and gave it back.
+        self.reserve_roots(stream_paths.iter().count())?;
 
-        // We need to associate the stream context with our callback in order to propagate events
-        // to the rest of the system. This will be owned by the stream, and will be freed when the
-        // stream is closed. This means we will leak the context if we panic before reaching
-        // `FSEventStreamRelease`.
-        let context = Box::into_raw(Box::new(StreamContextInfo {
-            event_handler: self.event_handler.clone(),
-            recursive_info: self
-                .watches
+        // `stop()` signals this source to stop the runloop thread. It is created before the
+        // stream, so a failure leaves nothing to clean up.
+        let mut stop_context = cf::CFRunLoopSourceContext {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(stop_current_runloop),
+        };
+        // SAFETY: `stop_context` is valid for the call; the source copies it.
+        let stop_source = unsafe { cf::CFRunLoopSource::new(None, 0, &mut stop_context) }
+            .ok_or_else(|| Error::new(ErrorKind::WatchStartFailed))?;
+
+        // Used to stop the runloop thread without relying on privileged APIs or
+        // on `CFRunLoopIsWaiting()` becoming true under heavy event load.
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        // The stream owns the callback context. Creation and spawn failures clean it up;
+        // panics before cleanup can still leak it.
+        let recursive_info = Arc::new(Mutex::new(
+            self.watches
                 .iter()
                 .map(|(path, entry)| (path.clone(), entry.info.clone()))
                 .collect(),
+        ));
+        let context = Box::into_raw(Box::new(StreamContextInfo {
+            event_handler: self.event_handler.clone(),
+            recursive_info: recursive_info.clone(),
             event_kinds: self.event_kinds,
+            stop_flag: stop_flag.clone(),
         }));
 
         let stream_context = fs::FSEventStreamContext {
@@ -634,50 +883,75 @@ impl FsEventWatcher {
             copyDescription: None,
         };
 
+        // Only a replacement whose predecessor has already stopped needs replay.
+        // Overlapping streams start live to avoid delaying new events behind history.
+        let resume_from = self
+            .since_when
+            .unwrap_or_else(|| unsafe { fs::FSEventsGetCurrentEventId() });
+        let since_when = self.since_when.unwrap_or(fs::kFSEventStreamEventIdSinceNow);
         let stream = unsafe {
             fs::FSEventStreamCreate(
                 cf::kCFAllocatorDefault,
                 Some(callback),
                 &stream_context as *const _ as *mut _,
                 stream_paths.as_opaque(),
-                self.since_when,
+                since_when,
                 self.latency,
                 self.flags,
             )
         };
+        if stream.is_null() {
+            // SAFETY: Apple documents `release` as called only when the stream is
+            // deallocated. No stream was created, so we still own the context.
+            unsafe {
+                release_context(context.cast());
+            }
+            log::error!("FSEventStreamCreate returned NULL");
+            return Err(Error::new(ErrorKind::WatchStartFailed));
+        }
 
         // Wrapper to help send CFRunLoop types across threads.
-        struct CFRunLoopSendWrapper(
-            cf::CFRetained<cf::CFRunLoop>,
-            cf::CFRetained<cf::CFRunLoopSource>,
-        );
+        struct CFRunLoopSendWrapper(cf::CFRetained<cf::CFRunLoop>);
 
         // Safety:
-        // - According to the Apple documentation, it's safe to move `CFRunLoop`s and
-        //   `CFRunLoopSource`s across threads.
+        // - According to the Apple documentation, it's safe to move `CFRunLoop`s across threads.
         //   https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/ThreadSafetySummary/ThreadSafetySummary.html
         unsafe impl Send for CFRunLoopSendWrapper {}
+
+        // Wrapper to help send the stop source to the runloop thread.
+        struct StopSourceSendWrapper(cf::CFRetained<cf::CFRunLoopSource>);
+
+        // SAFETY: Only the runloop thread adds the source to a runloop and invalidates it. This
+        // thread only signals it, which `CFRunLoopSourceSignal` allows from any thread.
+        unsafe impl Send for StopSourceSendWrapper {}
 
         // Wrapper to help send FSEventStreamRef types across threads.
         struct FSEventStreamSendWrapper(fs::FSEventStreamRef);
 
-        // TODO: Write docs for the safety of this impl.
-        // SAFETY: Unclear?
+        // SAFETY: The stream is moved before it is scheduled or started. If spawning succeeds,
+        // only the receiving thread accesses it: it schedules, starts, stops, invalidates and
+        // releases the stream on its own runloop. The stream owns its boxed StreamContextInfo until
+        // release_context runs; shared handler and watch data are protected by Arc<Mutex<_>>.
+        // See Apple's create-then-schedule lifecycle:
+        // https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/UsingtheFSEventsFramework/UsingtheFSEventsFramework.html
         unsafe impl Send for FSEventStreamSendWrapper {}
 
         // move into thread
-        let stream = FSEventStreamSendWrapper(stream);
+        let stream_to_send = FSEventStreamSendWrapper(stream);
+        let stop_source_to_send = StopSourceSendWrapper(stop_source.clone());
 
         // channel to pass runloop around
         let (rl_tx, rl_rx) = unbounded();
 
+        let stop_flag_thread = Arc::clone(&stop_flag);
+
         let thread_handle = thread::Builder::new()
             .name("notify-rs fsevents loop".to_string())
             .spawn(move || {
-                // Keep the shared path count reserved until this stream is released.
-                let _path_reservation = path_reservation;
-                let _ = &stream;
-                let stream = stream.0;
+                let _ = &stream_to_send;
+                let stream = stream_to_send.0;
+                let _ = &stop_source_to_send;
+                let stop_source = stop_source_to_send.0;
 
                 unsafe {
                     // Safety:
@@ -692,54 +966,59 @@ impl FsEventWatcher {
                         &cur_runloop,
                         cf::kCFRunLoopDefaultMode.expect("Failed to get default runloop mode"),
                     );
-                    if !fs::FSEventStreamStart(stream) {
+                    if !start_stream(stream) {
                         fs::FSEventStreamInvalidate(stream);
                         fs::FSEventStreamRelease(stream);
+                        log::error!("FSEventStreamStart returned false");
                         rl_tx
                             .send(Err(Error::new(ErrorKind::FsEventStreamStart)))
                             .expect("Unable to send error for FSEventStreamStart");
-                        return;
+                        return resume_from;
                     }
 
-                    // The source through which stop() asks this thread to shut down. It
-                    // must be created and added to the runloop before the handles are
-                    // published below, so the caller can never signal a source that is
-                    // not registered yet.
-                    let mut stop_source_context = cf::CFRunLoopSourceContext {
-                        version: 0,
-                        info: ptr::null_mut(),
-                        retain: None,
-                        release: None,
-                        copyDescription: None,
-                        equal: None,
-                        hash: None,
-                        schedule: None,
-                        cancel: None,
-                        perform: Some(stop_runloop_perform),
-                    };
-                    let stop_source = cf::CFRunLoopSource::new(
-                        cf::kCFAllocatorDefault,
-                        0,
-                        &mut stop_source_context,
-                    )
-                    .expect("Failed to create stop source");
+                    // `stop()` signals the stop source, then calls `CFRunLoopStop` +
+                    // `CFRunLoopWakeUp` and joins this thread. `CFRunLoopStop` is discarded if
+                    // `stop()` calls it before this thread enters the runloop; the signaled
+                    // source is not: the runloop performs it once entered, and it stops the
+                    // runloop from inside. So the runloop waits without a timeout, and an idle
+                    // watcher does not wake.
                     cur_runloop.add_source(Some(&stop_source), cf::kCFRunLoopDefaultMode);
 
-                    // `stop()` will signal `stop_source`, wake the runloop, and then join
-                    // this thread.
                     rl_tx
-                        .send(Ok(CFRunLoopSendWrapper(cur_runloop, stop_source.clone())))
+                        .send(Ok(CFRunLoopSendWrapper(cur_runloop)))
                         .expect("Unable to send runloop to watcher");
 
-                    // Block until the pending signal on `stop_source` (if any) or a later
-                    // one stops the loop from the inside; see `stop()`.
-                    cf::CFRunLoop::run();
-
+                    while !stop_flag_thread.load(Ordering::Acquire) {
+                        let result = cf::CFRunLoop::run_in_mode(
+                            cf::kCFRunLoopDefaultMode,
+                            RUNLOOP_RUN_SECONDS,
+                            false,
+                        );
+                        #[cfg(test)]
+                        RUNLOOP_TIMEOUTS.fetch_add(
+                            usize::from(result == cf::CFRunLoopRunResult::TimedOut),
+                            Ordering::Relaxed,
+                        );
+                        if result == cf::CFRunLoopRunResult::Finished {
+                            break;
+                        }
+                    }
                     stop_source.invalidate();
                     fs::FSEventStreamStop(stream);
+                    // The runloop has finished all callbacks. Preserve the last
+                    // delivered ID before releasing the stream so its replacement
+                    // also receives events queued before or during the restart.
+                    let since_when =
+                        resume_id(fs::FSEventStreamGetLatestEventId(stream), resume_from);
                     fs::FSEventStreamInvalidate(stream);
                     fs::FSEventStreamRelease(stream);
+                    since_when
                 }
+            })
+            .inspect_err(|_| {
+                // SAFETY: Spawning failed, so no thread has used the stream. Releasing it
+                // also frees its context. It was never scheduled, so do not invalidate it.
+                unsafe { fs::FSEventStreamRelease(stream) };
             })?;
         // block until runloop has been sent
         let runloop_wrapper = match rl_rx.recv() {
@@ -761,8 +1040,12 @@ impl FsEventWatcher {
         };
         self.runloop = Some(RunLoopHandle {
             runloop: runloop_wrapper.0,
-            stop_source: runloop_wrapper.1,
+            stop_source,
+            stop_flag,
             thread_handle,
+            recursive_info,
+            #[cfg(test)]
+            since_when,
         });
 
         Ok(())
@@ -771,6 +1054,21 @@ impl FsEventWatcher {
     fn configure_raw_mode(&mut self, _config: Config, tx: Sender<Result<bool>>) {
         tx.send(Ok(false))
             .expect("configuration channel disconnect");
+    }
+}
+
+/// The event ID that the replacement of a stopped stream starts from, given the stopped
+/// stream's latest event ID and the earliest ID it may resume from.
+fn resume_id(
+    latest: fs::FSEventStreamEventId,
+    resume_from: fs::FSEventStreamEventId,
+) -> fs::FSEventStreamEventId {
+    // A stream that started from now reports that as its latest ID until its first callback.
+    if latest == fs::kFSEventStreamEventIdSinceNow {
+        resume_from
+    } else {
+        // RootChanged events have ID zero; never rewind past `resume_from`.
+        latest.max(resume_from)
     }
 }
 
@@ -808,6 +1106,49 @@ unsafe extern "C-unwind" fn callback(
     .map_err(|_| {
         log::error!("panic in FSEvents callback; dropping pending events");
     });
+
+    // An event handler may run this runloop itself. A stop that comes meanwhile ends that inner
+    // run, which also performs the stop source, and leaves the runloop thread's own run going.
+    // SAFETY: The stream owns this boxed context and releases it only after callbacks finish.
+    let info = unsafe { &*(info as *const StreamContextInfo) };
+    if info.stop_flag.load(Ordering::Acquire) {
+        // SAFETY: The callback runs on the runloop thread; the function does not use its argument.
+        unsafe { stop_current_runloop(ptr::null_mut()) };
+    }
+}
+
+/// Finds the most specific watch whose coverage of `path` began before `event_id`.
+/// Newer watches are skipped so queued events can reach a recursive ancestor.
+/// `None` skips the ID check.
+///
+/// Looks up the path and its ancestors by hash, without scanning all watches.
+fn watch_for<'a>(
+    recursive_info: &'a HashMap<PathBuf, WatchInfo>,
+    path: &Path,
+    event_id: Option<fs::FSEventStreamEventId>,
+) -> Option<(&'a PathBuf, &'a WatchInfo)> {
+    let is_after = |since| event_id.is_none_or(|event_id| event_id > since);
+    if let Some(watch) = recursive_info
+        .get_key_value(path)
+        .filter(|(_, watch_info)| is_after(watch_info.since))
+    {
+        return Some(watch);
+    }
+    path.ancestors()
+        .skip(1)
+        .enumerate()
+        .find_map(|(depth, ancestor)| {
+            let (watch_path, watch_info) = recursive_info.get_key_value(ancestor)?;
+            // Any watch matches its direct children.
+            let since = if depth == 0 {
+                watch_info.since
+            } else if watch_info.is_recursive {
+                watch_info.deep_since
+            } else {
+                return None;
+            };
+            is_after(since).then_some((watch_path, watch_info))
+        })
 }
 
 unsafe fn callback_impl(
@@ -816,20 +1157,23 @@ unsafe fn callback_impl(
     num_events: libc::size_t,                          // size_t numEvents
     event_paths: NonNull<libc::c_void>,                // void *eventPaths
     event_flags: NonNull<fs::FSEventStreamEventFlags>, // const FSEventStreamEventFlags eventFlags[]
-    _event_ids: NonNull<fs::FSEventStreamEventId>,     // const FSEventStreamEventId eventIds[]
+    event_ids: NonNull<fs::FSEventStreamEventId>,      // const FSEventStreamEventId eventIds[]
 ) {
     let event_paths = event_paths.as_ptr() as *const *const libc::c_char;
-    let info = info as *const StreamContextInfo;
-    let event_handler_mutex = &(*info).event_handler;
-    let event_kinds = (*info).event_kinds;
+    // SAFETY: The stream owns this boxed context and releases it only after callbacks finish.
+    let info = unsafe { &*(info as *const StreamContextInfo) };
+    let event_handler_mutex = &info.event_handler;
+    let event_kinds = info.event_kinds;
     let mut event_handler_guard = None;
 
     for p in 0..num_events {
         // Paths are not guaranteed to be valid UTF-8 (e.g. NFS); keep them as raw bytes.
-        let path = CStr::from_ptr(*event_paths.add(p));
+        // SAFETY: FSEvents provides `num_events` valid, NUL-terminated paths for this callback.
+        let path = unsafe { CStr::from_ptr(*event_paths.add(p)) };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
 
-        let raw_flag = *event_flags.as_ptr().add(p) as u32;
+        // SAFETY: FSEvents provides `num_events` flags, and `p` is within that range.
+        let raw_flag = unsafe { *event_flags.as_ptr().add(p) };
         let flag = StreamFlags::from_bits_truncate(raw_flag);
         let unknown_bits = raw_flag & !StreamFlags::all().bits();
         if unknown_bits != 0 {
@@ -837,31 +1181,47 @@ unsafe fn callback_impl(
             log::trace!("unknown FSEventStreamEventFlags bits: 0x{unknown_bits:08x}");
         }
 
-        let mut watch_match = None;
-        for (watch_path, watch_info) in &(*info).recursive_info {
-            if path.starts_with(watch_path) {
-                let matches_watch = if watch_info.is_recursive || path == watch_path {
-                    true
-                } else if let Some(parent_path) = path.parent() {
-                    parent_path == watch_path
-                } else {
-                    false
-                };
+        // SAFETY: FSEvents provides `num_events` IDs, and `p` is within that range.
+        let event_id = unsafe { *event_ids.as_ptr().add(p) };
+        // Keep ID-zero events (such as RootChanged) and rescan notices regardless of watch age.
+        let event_id =
+            Some(event_id).filter(|&id| id != 0 && !flag.contains(StreamFlags::MUST_SCAN_SUBDIRS));
 
-                if matches_watch
-                    && watch_match.as_ref().is_none_or(
-                        |(matched_path, _): &(&PathBuf, &WatchInfo)| {
-                            watch_path.as_os_str().as_bytes().len()
-                                > matched_path.as_os_str().as_bytes().len()
-                        },
-                    )
-                {
-                    watch_match = Some((watch_path, watch_info));
+        let recursive_info = info
+            .recursive_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some((watch_path, watch_info)) = watch_for(&recursive_info, path, event_id) else {
+            // FSEvents reports MustScanSubDirs at an ancestor of the
+            // registered watches (often `/` or the common parent). Those
+            // paths fail membership, but the recovery notice must still
+            // reach the handler.
+            if flag.contains(StreamFlags::MUST_SCAN_SUBDIRS) {
+                drop(recursive_info);
+                let mut ev = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+                ev = if flag.contains(StreamFlags::USER_DROPPED) {
+                    ev.set_info("rescan: user dropped")
+                } else if flag.contains(StreamFlags::KERNEL_DROPPED) {
+                    ev.set_info("rescan: kernel dropped")
+                } else {
+                    ev
+                };
+                ev.paths.push(path.to_path_buf());
+                if event_kinds.matches(&ev.kind) {
+                    let event_handler = event_handler_guard.get_or_insert_with(|| {
+                        match event_handler_mutex.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        }
+                    });
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        event_handler.handle_event(Ok(ev));
+                    }))
+                    .map_err(|_| {
+                        log::error!("panic in FSEvents event handler; dropping event");
+                    });
                 }
             }
-        }
-
-        let Some((watch_path, watch_info)) = watch_match else {
             continue;
         };
         let translated_count = translated_event_count(&flag, true);
@@ -870,6 +1230,9 @@ unsafe fn callback_impl(
         }
         // Most FSEvents flags produce one Event; move the reported path in that case.
         let mut event_path = Some(reported_path(watch_path, &watch_info.reported_path, path));
+        let user_data = watch_info.user_data;
+        // Do not hold the watch information lock while invoking user code.
+        drop(recursive_info);
         let single_translated_event = translated_count == 1;
 
         log::trace!("FSEvent: path = `{}`, flag = {:?}", path.display(), flag);
@@ -879,12 +1242,12 @@ unsafe fn callback_impl(
             if !event_kinds.matches(&ev.kind) {
                 return;
             }
+            if let Some(user_data) = user_data {
+                ev = ev.set_user_data(user_data);
+            }
             if single_translated_event {
-                ev.paths.push(
-                    event_path.take().unwrap_or_else(|| {
-                        reported_path(watch_path, &watch_info.reported_path, path)
-                    }),
-                );
+                ev.paths
+                    .push(event_path.take().expect("single translated event path"));
             } else {
                 ev.paths
                     .push(event_path.as_ref().expect("translated event path").clone());
@@ -918,7 +1281,13 @@ impl Watcher for FsEventWatcher {
     }
 
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
-        self.watch_inner(path, recursive_mode)
+        self.watch_with(path, crate::WatchPathConfig::new(recursive_mode))
+    }
+
+    fn watch_with(&mut self, path: &Path, config: crate::WatchPathConfig) -> Result<()> {
+        let user_data = config.user_data();
+        self.watch_inner(path, config)
+            .map_err(|err| err.set_user_data_opt(user_data))
     }
 
     fn unwatch(&mut self, path: &Path) -> Result<()> {
@@ -935,15 +1304,15 @@ impl Watcher for FsEventWatcher {
         rx.recv()?
     }
 
-    fn watched_paths(&self) -> Result<Vec<(PathBuf, RecursiveMode)>> {
+    fn watched_paths(&self) -> Result<Vec<WatchedPath>> {
         // Unlike the channel-based backends, FSEvents keeps watch state on the watcher itself.
-        // The runloop callback gets a cloned snapshot in `StreamContextInfo`, so it does not
+        // The runloop callback reads a separate map of watch information, so it does not
         // mutate or read this map concurrently.
         Ok(self
             .watches
             .iter()
             .map(|(_path, WatchEntry { info, .. })| {
-                (
+                WatchedPath::new(
                     info.reported_path.clone(),
                     if info.is_recursive {
                         RecursiveMode::Recursive
@@ -966,20 +1335,20 @@ impl Drop for FsEventWatcher {
     }
 }
 
-/// Grabbed from <https://docs.rs/fsevent-sys/4.1.0/src/fsevent_sys/core_foundation.rs.html#149-230>.
+/// Resolve the nearest reachable ancestor through a Core Foundation file reference,
+/// then append any missing path components.
 ///
-/// TODO: Could we simplify this?
-unsafe fn path_to_cfstring_ref(
-    source: &Path,
-    err: &mut *mut cf::CFError,
-) -> Option<cf::CFRetained<cf::CFString>> {
+/// Adapted from <https://docs.rs/fsevent-sys/4.1.0/src/fsevent_sys/core_foundation.rs.html#149-230>.
+fn path_to_cfstring_ref(source: &Path) -> Option<cf::CFRetained<cf::CFString>> {
     let url = cf::CFURL::from_file_path(source)?;
 
     let mut placeholder = url.absolute_url()?;
 
     let imaginary = cf::CFMutableArray::empty();
 
-    while !unsafe { placeholder.resource_is_reachable(err) } {
+    // These CFURL APIs accept null error outputs. We only need success/failure,
+    // so avoid taking ownership of CFErrors during retries or URL conversion.
+    while !unsafe { placeholder.resource_is_reachable(ptr::null_mut()) } {
         if let Some(child) = placeholder.last_path_component() {
             imaginary.insert(0, &*child);
         }
@@ -987,9 +1356,11 @@ unsafe fn path_to_cfstring_ref(
         placeholder = cf::CFURL::new_copy_deleting_last_path_component(None, Some(&placeholder))?;
     }
 
-    let url = unsafe { cf::CFURL::new_file_reference_url(None, Some(&placeholder), err) }?;
+    let url =
+        unsafe { cf::CFURL::new_file_reference_url(None, Some(&placeholder), ptr::null_mut()) }?;
 
-    let mut placeholder = unsafe { cf::CFURL::new_file_path_url(None, Some(&url), err) }?;
+    let mut placeholder =
+        unsafe { cf::CFURL::new_file_path_url(None, Some(&url), ptr::null_mut()) }?;
 
     for component in imaginary {
         placeholder = cf::CFURL::new_copy_appending_path_component(
@@ -1005,7 +1376,8 @@ unsafe fn path_to_cfstring_ref(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     use crate::{ErrorKind, WatchPathConfig};
 
@@ -1016,24 +1388,675 @@ mod tests {
         channel()
     }
 
+    fn watch_info(is_recursive: bool) -> WatchInfo {
+        WatchInfo {
+            is_recursive,
+            reported_path: PathBuf::from("/reported"),
+            user_data: None,
+            since: 0,
+            deep_since: 0,
+        }
+    }
+
+    #[test]
+    fn watch_for_matches_each_kind_of_watch() {
+        let mut recursive_info = HashMap::new();
+        recursive_info.insert(PathBuf::from("/repo"), watch_info(false));
+        recursive_info.insert(PathBuf::from("/repo/src"), watch_info(false));
+        recursive_info.insert(PathBuf::from("/deep"), watch_info(true));
+        recursive_info.insert(PathBuf::from("/deep/inner"), watch_info(false));
+        recursive_info.insert(PathBuf::from("/single/file.txt"), watch_info(false));
+
+        let cases = [
+            // A watched path itself, recursive or not.
+            ("/repo", Some("/repo")),
+            ("/deep", Some("/deep")),
+            ("/single/file.txt", Some("/single/file.txt")),
+            // A direct child of a non-recursive watch.
+            ("/repo/readme.md", Some("/repo")),
+            ("/repo/src/main.rs", Some("/repo/src")),
+            // A grandchild of a non-recursive watch whose own parent is unwatched.
+            ("/repo/target/debug", None),
+            // Any descendant of a recursive watch.
+            ("/deep/a", Some("/deep")),
+            ("/deep/a/b/c", Some("/deep")),
+            // The more specific of a recursive watch and a nested watch.
+            ("/deep/inner/x", Some("/deep/inner")),
+            ("/deep/inner/x/y", Some("/deep")),
+            // A sibling sharing a prefix of characters, not of components.
+            ("/repository/readme.md", None),
+            ("/deeper/a", None),
+            // The parent of a watched file, and its other children.
+            ("/single", None),
+            ("/single/other.txt", None),
+            // Nothing watched above it at all.
+            ("/elsewhere/x", None),
+            ("/", None),
+        ];
+        for (path, expected) in cases {
+            let matched = watch_for(&recursive_info, Path::new(path), None)
+                .map(|(watch_path, _)| watch_path.as_path());
+            assert_eq!(matched, expected.map(Path::new), "{path}");
+        }
+    }
+
+    #[test]
+    fn watch_for_agrees_with_a_scan_of_every_watch() {
+        // The decision a scan of every watched path makes, keeping the
+        // longest match, which `watch_for` replaces: kept here as the
+        // reference it must agree with.
+        fn scan<'a>(
+            recursive_info: &'a HashMap<PathBuf, WatchInfo>,
+            path: &Path,
+        ) -> Option<&'a PathBuf> {
+            recursive_info
+                .iter()
+                .filter(|(watch_path, watch_info)| {
+                    path.starts_with(watch_path)
+                        && (watch_info.is_recursive
+                            || path == watch_path.as_path()
+                            || path.parent() == Some(watch_path.as_path()))
+                })
+                .map(|(watch_path, _)| watch_path)
+                .max_by_key(|watch_path| watch_path.as_os_str().as_bytes().len())
+        }
+
+        let watches: [(&str, bool); 7] = [
+            ("/a", false),
+            ("/a/b", true),
+            ("/a/b/c", false),
+            ("/a/b/c/d", true),
+            ("/x/y", false),
+            ("/x/y/z.txt", false),
+            ("/r", true),
+        ];
+        let paths = [
+            "/",
+            "/a",
+            "/a/b",
+            "/a/b/c",
+            "/a/b/c/d",
+            "/a/b/c/d/e",
+            "/a/b/c/d/e/f",
+            "/a/b/q/r",
+            "/a/z",
+            "/a/z/q",
+            "/ab",
+            "/x",
+            "/x/y",
+            "/x/y/z.txt",
+            "/x/y/w",
+            "/x/y/w/v",
+            "/r",
+            "/r/s/t",
+            "/rs",
+        ];
+        // Every subset of the watches, so each path is judged against watches
+        // that are recursive, non-recursive, nested in each other and absent.
+        for mask in 0u32..(1 << watches.len()) {
+            let recursive_info: HashMap<PathBuf, WatchInfo> = watches
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, &(watch_path, is_recursive))| {
+                    (PathBuf::from(watch_path), watch_info(is_recursive))
+                })
+                .collect();
+            for path in paths {
+                assert_eq!(
+                    watch_for(&recursive_info, Path::new(path), None)
+                        .map(|(watch_path, _)| watch_path),
+                    scan(&recursive_info, Path::new(path)),
+                    "{path} against {recursive_info:?}"
+                );
+            }
+        }
+    }
+
+    fn runloop_thread_id(watcher: &FsEventWatcher) -> thread::ThreadId {
+        watcher
+            .runloop
+            .as_ref()
+            .expect("watcher to be running")
+            .thread_handle
+            .thread()
+            .id()
+    }
+
+    fn wait_for_path(rx: &mpsc::Receiver<Result<Event>>, path: &Path) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|err| panic!("missing event for {}: {err}", path.display()))
+                .expect("watcher event");
+            if event.paths.iter().any(|event_path| event_path == path) {
+                return event;
+            }
+        }
+    }
+
+    // Block the native runloop, rather than racing a sleep against event delivery.
+    // The source owns its context and is released along with the runloop.
+    fn pause_runloop(watcher: &FsEventWatcher) -> mpsc::Sender<()> {
+        type Pause = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+        unsafe extern "C-unwind" fn perform(info: *mut libc::c_void) {
+            let (entered, resume) = unsafe { &*info.cast::<Pause>() };
+            let _ = entered.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(20));
+        }
+
+        unsafe extern "C-unwind" fn release(info: *const libc::c_void) {
+            drop(unsafe { Box::from_raw(info.cast_mut().cast::<Pause>()) });
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let mut context = cf::CFRunLoopSourceContext {
+            version: 0,
+            info: Box::into_raw(Box::new((entered_tx, resume_rx))).cast(),
+            retain: None,
+            release: Some(release),
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(perform),
+        };
+        let runloop = &watcher.runloop.as_ref().expect("running watcher").runloop;
+        let source = unsafe {
+            cf::CFRunLoopSource::new(cf::kCFAllocatorDefault, isize::MIN, &mut context)
+                .expect("pause source")
+        };
+        runloop.add_source(Some(&source), unsafe { cf::kCFRunLoopDefaultMode });
+        source.signal();
+        runloop.wake_up();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("runloop paused");
+        resume_tx
+    }
+
+    // Resume only after the old stream is stopping, leaving queued events for its replacement.
+    fn restart_while_paused(
+        watcher: &mut FsEventWatcher,
+        resume: mpsc::Sender<()>,
+        change: &str,
+        apply: impl FnOnce(&mut FsEventWatcher),
+    ) {
+        let stop_flag = watcher.runloop.as_ref().unwrap().stop_flag.clone();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let stopped = stop_flag.load(Ordering::Acquire);
+                resume.send(()).expect("resume runloop");
+                assert!(stopped, "{change} did not stop the old stream");
+            });
+            apply(watcher);
+        });
+    }
+
+    #[test]
+    fn queued_events_survive_watch_root_stream_replacements() {
+        for change in [
+            "watch",
+            "rewatch",
+            "unwatch",
+            "update_paths",
+            "failed_update_paths",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let a = root.join("a");
+            let b = root.join("b");
+            let c = root.join("c");
+            for path in [&a, &b, &c] {
+                std::fs::create_dir(path).unwrap();
+            }
+
+            let (tx, rx) = mpsc::channel();
+            let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+            watcher.flags |= fs::kFSEventStreamCreateFlagWatchRoot;
+            watcher
+                .update_paths(vec![
+                    PathOp::watch_recursive(a.clone()),
+                    PathOp::watch_recursive(b.clone()),
+                ])
+                .unwrap();
+
+            // A separate stream confirms that FSEvents has produced the pending
+            // event while the stream under test cannot invoke its callback.
+            let (observer_tx, observer_rx) = mpsc::channel();
+            let mut observer = FsEventWatcher::new(observer_tx, Config::default()).unwrap();
+            observer.watch(&a, RecursiveMode::Recursive).unwrap();
+            let resume = pause_runloop(&watcher);
+            let path = a.join("pending");
+            std::fs::write(&path, "pending event").unwrap();
+            wait_for_path(&observer_rx, &path);
+            assert!(
+                rx.try_iter()
+                    .all(|event| !event.unwrap().paths.contains(&path))
+            );
+
+            restart_while_paused(&mut watcher, resume, change, |watcher| match change {
+                "watch" => watcher.watch(&c, RecursiveMode::Recursive).unwrap(),
+                "rewatch" => watcher.watch(&a, RecursiveMode::NonRecursive).unwrap(),
+                "unwatch" => watcher.unwatch(&b).unwrap(),
+                "update_paths" => watcher
+                    .update_paths(vec![
+                        PathOp::unwatch(b.clone()),
+                        PathOp::watch_recursive(c.clone()),
+                    ])
+                    .unwrap(),
+                "failed_update_paths" => {
+                    let err = watcher
+                        .update_paths(vec![
+                            PathOp::unwatch(b.clone()),
+                            PathOp::unwatch(root.join("missing")),
+                            PathOp::watch_recursive(c.clone()),
+                        ])
+                        .unwrap_err();
+                    assert!(matches!(err.source.kind, ErrorKind::WatchNotFound));
+                    assert_eq!(err.remaining.len(), 1);
+                }
+                _ => unreachable!(),
+            });
+            wait_for_path(&rx, &path);
+        }
+    }
+
+    #[test]
+    fn events_before_a_watch_are_not_delivered() {
+        for change in ["watch", "update_paths"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let a = root.join("a");
+            let b = root.join("b");
+            for path in [&a, &b] {
+                std::fs::create_dir(path).unwrap();
+            }
+
+            let (tx, rx) = mpsc::channel();
+            let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+            watcher.flags |= fs::kFSEventStreamCreateFlagWatchRoot;
+            watcher.watch(&a, RecursiveMode::Recursive).unwrap();
+            // Establish the old stream's resume ID.
+            let first = a.join("first");
+            std::fs::create_dir(&first).unwrap();
+            wait_for_path(&rx, &first);
+
+            // Confirm each change with an observer before adding the watch.
+            // Directory creation avoids the separate create/write events of file writes.
+            let (observer_tx, observer_rx) = mpsc::channel();
+            let mut observer = FsEventWatcher::new(observer_tx, Config::default()).unwrap();
+            observer.watch(&root, RecursiveMode::Recursive).unwrap();
+            let resume = pause_runloop(&watcher);
+            let before = b.join("before");
+            let pending = a.join("pending");
+            for path in [&before, &pending] {
+                std::fs::create_dir(path).unwrap();
+                wait_for_path(&observer_rx, path);
+            }
+
+            restart_while_paused(&mut watcher, resume, change, |watcher| match change {
+                "watch" => watcher.watch(&b, RecursiveMode::Recursive).unwrap(),
+                "update_paths" => watcher
+                    .update_paths(vec![PathOp::watch_recursive(b.clone())])
+                    .unwrap(),
+                _ => unreachable!(),
+            });
+
+            let after = b.join("after");
+            std::fs::create_dir(&after).unwrap();
+            // Drain through a post-registration event to include the earlier IDs.
+            let mut delivered = Vec::new();
+            while !delivered.contains(&after) {
+                let event = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|err| panic!("{change}: missing event after the watch: {err}"))
+                    .expect("watcher event");
+                delivered.extend(event.paths);
+            }
+            assert!(delivered.contains(&pending), "{change}: {delivered:?}");
+            assert!(!delivered.contains(&before), "{change}: {delivered:?}");
+        }
+    }
+
+    #[test]
+    fn rewatching_keeps_the_starting_event_of_an_unchanged_target() {
+        fn advance_event_id(dir: &Path) {
+            let id = unsafe { fs::FSEventsGetCurrentEventId() };
+            std::fs::create_dir(dir.join(id.to_string())).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while unsafe { fs::FSEventsGetCurrentEventId() } == id {
+                assert!(Instant::now() < deadline, "FSEvents recorded no change");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let root = parent.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+        let watch = |watcher: &mut FsEventWatcher, mode| {
+            advance_event_id(&parent);
+            watcher
+                .append_path(&root, WatchPathConfig::new(mode))
+                .unwrap();
+            let info = &watcher.watches[&root].info;
+            (info.since, info.deep_since)
+        };
+
+        let (since, _) = watch(&mut watcher, RecursiveMode::NonRecursive);
+        // Enabling recursion preserves the direct-child boundary.
+        let (widened_since, deep_since) = watch(&mut watcher, RecursiveMode::Recursive);
+        assert_eq!(widened_since, since);
+        assert!(deep_since > since);
+        assert_eq!(
+            watch(&mut watcher, RecursiveMode::Recursive),
+            (since, deep_since)
+        );
+
+        // Replacing the target resets both boundaries.
+        std::fs::rename(&root, parent.join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let (replaced_since, replaced_deep_since) = watch(&mut watcher, RecursiveMode::Recursive);
+        assert!(replaced_since > deep_since);
+        assert_eq!(replaced_deep_since, replaced_since);
+
+        // Removing and re-adding the watch resets both boundaries.
+        watcher.remove_path(&root).unwrap();
+        let (rewatched_since, rewatched_deep_since) = watch(&mut watcher, RecursiveMode::Recursive);
+        assert!(rewatched_since > replaced_since);
+        assert_eq!(rewatched_deep_since, rewatched_since);
+    }
+
+    #[test]
+    fn replacement_delivers_live_events_before_the_old_stream_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        watcher.watch(&a, RecursiveMode::Recursive).unwrap();
+        let resume = pause_runloop(&watcher);
+        let stopping = watcher.runloop.as_ref().unwrap().stop_flag.clone();
+        thread::scope(|scope| {
+            scope.spawn(|| watcher.watch(&b, RecursiveMode::Recursive).unwrap());
+            assert!(sleep_until(
+                || stopping.load(Ordering::Acquire),
+                Duration::from_secs(10)
+            ));
+            // Only the replacement watches b. It must deliver while the old
+            // runloop is still paused inside its callback.
+            let path = b.join("during");
+            std::fs::write(&path, "").unwrap();
+            wait_for_path(&rx, &path);
+            resume.send(()).expect("resume old runloop");
+        });
+        assert_eq!(
+            watcher.runloop.as_ref().unwrap().since_when,
+            fs::kFSEventStreamEventIdSinceNow
+        );
+    }
+
+    #[test]
+    fn only_a_watch_root_replacement_stream_starts_from_an_event_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        for path in [&a, &b] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let started_from = |watcher: &FsEventWatcher| {
+            watcher
+                .runloop
+                .as_ref()
+                .expect("running watcher")
+                .since_when
+        };
+        let current_id = || unsafe { fs::FSEventsGetCurrentEventId() };
+
+        let (tx, _rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        watcher.flags |= fs::kFSEventStreamCreateFlagWatchRoot;
+        let before = current_id();
+        watcher.watch(&a, RecursiveMode::Recursive).unwrap();
+        assert_eq!(started_from(&watcher), fs::kFSEventStreamEventIdSinceNow);
+
+        // The stream that replaces it resumes from an event ID.
+        watcher.watch(&b, RecursiveMode::Recursive).unwrap();
+        let resumed_from = started_from(&watcher);
+        assert!(
+            (before..=current_id()).contains(&resumed_from),
+            "resumed from {resumed_from}, first watched after {before}"
+        );
+
+        // With no root left there is nothing to resume.
+        watcher.unwatch(&a).unwrap();
+        watcher.unwatch(&b).unwrap();
+        watcher.watch(&a, RecursiveMode::Recursive).unwrap();
+        assert_eq!(started_from(&watcher), fs::kFSEventStreamEventIdSinceNow);
+    }
+
+    #[test]
+    fn a_stream_without_a_latest_event_is_resumed_from_its_starting_event() {
+        // A stream that started from now and has had no event.
+        assert_eq!(resume_id(fs::kFSEventStreamEventIdSinceNow, 7), 7);
+        // A stream whose only event was a RootChanged.
+        assert_eq!(resume_id(0, 7), 7);
+        assert_eq!(resume_id(9, 7), 9);
+    }
+
+    #[test]
+    fn events_during_stream_restart_are_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+
+        let before = root.join("before");
+        std::fs::write(&before, "before restart").unwrap();
+        wait_for_path(&rx, &before);
+        watcher.stop();
+        assert!(watcher.since_when.is_some());
+
+        let (observer_tx, observer_rx) = mpsc::channel();
+        let mut observer = FsEventWatcher::new(observer_tx, Config::default()).unwrap();
+        observer.watch(&root, RecursiveMode::Recursive).unwrap();
+        let during = root.join("during");
+        std::fs::write(&during, "during restart").unwrap();
+        wait_for_path(&observer_rx, &during);
+
+        watcher.run().unwrap();
+        wait_for_path(&rx, &during);
+
+        watcher.unwatch(&root).unwrap();
+        assert_eq!(watcher.since_when, None);
+    }
+
+    #[test]
+    fn unchanged_stream_roots_keep_pending_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let child = root.join("child");
+        let nested = child.join("nested");
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        watcher.watch(&child, RecursiveMode::Recursive).unwrap();
+        let thread_id = runloop_thread_id(&watcher);
+        let resume = pause_runloop(&watcher);
+        let pending = root.join("pending");
+        std::fs::write(&pending, "pending event").unwrap();
+
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        watcher.unwatch(&child).unwrap();
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        assert!(matches!(
+            watcher.unwatch(&missing).unwrap_err().kind,
+            ErrorKind::WatchNotFound
+        ));
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+
+        watcher.update_paths(vec![]).unwrap();
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        watcher
+            .update_paths(vec![PathOp::watch_recursive(child.clone())])
+            .unwrap();
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        watcher
+            .update_paths(vec![PathOp::unwatch(child.clone())])
+            .unwrap();
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+
+        let err = watcher
+            .update_paths(vec![PathOp::watch_recursive(missing.clone())])
+            .unwrap_err();
+        assert!(matches!(err.source.kind, ErrorKind::PathNotFound));
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+
+        // Successful operations before an error must still update the callback,
+        // even when the native stream's roots have not changed.
+        let err = watcher
+            .update_paths(vec![
+                PathOp::Watch(
+                    root.clone(),
+                    WatchPathConfig::new(RecursiveMode::NonRecursive),
+                ),
+                PathOp::unwatch(missing),
+                PathOp::watch_recursive(child),
+            ])
+            .unwrap_err();
+        assert!(matches!(err.source.kind, ErrorKind::WatchNotFound));
+        assert_eq!(err.remaining.len(), 1);
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        let recursive_info = watcher
+            .runloop
+            .as_ref()
+            .unwrap()
+            .recursive_info
+            .lock()
+            .unwrap();
+        assert!(!recursive_info[&root].is_recursive);
+        assert!(watch_for(&recursive_info, &nested.join("entry"), None).is_none());
+        drop(recursive_info);
+        resume.send(()).expect("resume runloop");
+        wait_for_path(&rx, &pending);
+
+        let path = root.join("entry");
+        std::fs::write(&path, "still watched").unwrap();
+        wait_for_path(&rx, &path);
+    }
+
+    #[test]
+    fn rewatching_a_replaced_root_restarts_the_stream() {
+        for batch in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().canonicalize().unwrap();
+            let root = parent.join("root");
+            std::fs::create_dir(&root).unwrap();
+
+            let (tx, rx) = mpsc::channel();
+            let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+            watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+            let thread_id = runloop_thread_id(&watcher);
+
+            std::fs::rename(&root, parent.join("old")).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            if batch {
+                watcher
+                    .update_paths(vec![PathOp::watch_recursive(root.clone())])
+                    .unwrap();
+            } else {
+                watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+            }
+            assert_ne!(runloop_thread_id(&watcher), thread_id);
+
+            let path = root.join("entry");
+            std::fs::write(&path, "replacement root").unwrap();
+            wait_for_path(&rx, &path);
+        }
+    }
+
     #[test]
     fn rewatching_same_path_replaces_recursive_info() {
         let dir = tempfile::tempdir().unwrap();
         let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
 
         watcher
-            .append_path(dir.path(), RecursiveMode::Recursive)
+            .append_path(dir.path(), WatchPathConfig::new(RecursiveMode::Recursive))
             .expect("watch recursively");
         watcher
-            .append_path(dir.path(), RecursiveMode::NonRecursive)
+            .append_path(
+                dir.path(),
+                WatchPathConfig::new(RecursiveMode::NonRecursive),
+            )
             .expect("rewatch non-recursively");
 
         let watched = watcher.watched_paths().expect("watched paths");
         assert_eq!(
             watched,
-            vec![(dir.path().to_path_buf(), RecursiveMode::NonRecursive)]
+            vec![WatchedPath::new(
+                dir.path().to_path_buf(),
+                RecursiveMode::NonRecursive
+            )]
         );
         assert_eq!(watcher.stream_paths().iter().count(), 1);
+    }
+
+    #[test]
+    fn user_data_changes_update_callback_without_restarting_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        let thread = runloop_thread_id(&watcher);
+        let config = WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(42);
+        watcher.watch_with(&root, config).unwrap();
+        assert_eq!(runloop_thread_id(&watcher), thread);
+        assert_eq!(
+            watcher
+                .runloop
+                .as_ref()
+                .unwrap()
+                .recursive_info
+                .lock()
+                .unwrap()[&root]
+                .user_data,
+            Some(42)
+        );
+        watcher
+            .update_paths(vec![PathOp::watch_recursive(root.clone())])
+            .unwrap();
+        assert_eq!(runloop_thread_id(&watcher), thread);
+        assert_eq!(
+            watcher
+                .runloop
+                .as_ref()
+                .unwrap()
+                .recursive_info
+                .lock()
+                .unwrap()[&root]
+                .user_data,
+            None
+        );
     }
 
     #[test]
@@ -1049,7 +2072,9 @@ mod tests {
             (child.as_path(), RecursiveMode::NonRecursive),
             (grandchild.as_path(), RecursiveMode::Recursive),
         ] {
-            watcher.append_path(path, mode).expect("watch");
+            watcher
+                .append_path(path, WatchPathConfig::new(mode))
+                .expect("watch");
         }
 
         assert_eq!(watcher.stream_paths().iter().count(), 1);
@@ -1074,13 +2099,47 @@ mod tests {
 
         let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
         watcher
-            .append_path(&first, RecursiveMode::Recursive)
+            .append_path(&first, WatchPathConfig::new(RecursiveMode::Recursive))
             .expect("watch first");
         watcher
-            .append_path(&second, RecursiveMode::Recursive)
+            .append_path(&second, WatchPathConfig::new(RecursiveMode::Recursive))
             .expect("watch second");
 
         assert_eq!(watcher.stream_paths().iter().count(), 2);
+    }
+
+    #[test]
+    fn roots_at_counts_a_path_and_the_watches_nested_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let parent = root.join("parent");
+        // Byte order would sort these siblings between `parent` and its subtree.
+        let siblings = [root.join("parent-other"), root.join("parent.d")];
+        let nested = [parent.join("first"), parent.join("second/deep")];
+        for path in siblings.iter().chain(&nested) {
+            std::fs::create_dir_all(path).unwrap();
+        }
+
+        let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+        for path in siblings.iter().chain(&nested) {
+            watcher
+                .append_path(path, WatchPathConfig::new(RecursiveMode::NonRecursive))
+                .unwrap();
+        }
+        assert_eq!(watcher.roots_at(&parent, true), 2);
+        assert_eq!(watcher.roots_at(&parent, false), 0);
+        assert_eq!(watcher.roots_at(&root, true), 4);
+
+        watcher
+            .append_path(&parent, WatchPathConfig::new(RecursiveMode::Recursive))
+            .unwrap();
+        assert_eq!(watcher.roots_at(&parent, true), 1);
+        assert_eq!(watcher.roots_at(&parent, false), 1);
+        assert_eq!(watcher.roots_at(&root, true), 3);
+        assert_eq!(watcher.stream_paths().iter().count(), 3);
+
+        watcher.remove_path(&parent).unwrap();
+        assert_eq!(watcher.roots_at(&parent, true), 2);
     }
 
     #[test]
@@ -1093,11 +2152,92 @@ mod tests {
 
         let (mut watcher, mut rx) = watcher();
         watcher.watch_recursively(&tmpdir);
+        let thread_id = runloop_thread_id(&watcher.watcher);
         watcher.watch_recursively(&child);
+        assert_eq!(runloop_thread_id(&watcher.watcher), thread_id);
 
         let path = sibling.join("entry");
         std::fs::File::create_new(&path).expect("create");
 
+        rx.wait_unordered([expected(path).create_file()]);
+    }
+
+    #[test]
+    fn covered_watch_updates_callback_without_restarting_stream() {
+        let tmpdir = testdir();
+        let root = tmpdir.path().join("root");
+        let child = root.join("child");
+        let nested = child.join("nested");
+        let alias = tmpdir.path().join("alias");
+        std::fs::create_dir_all(&nested).expect("create dirs");
+        std::os::unix::fs::symlink(&child, &alias).expect("symlink");
+
+        let (mut watcher, mut rx) = watcher();
+        watcher.watch_recursively(&root);
+        let thread_id = runloop_thread_id(&watcher.watcher);
+        watcher.watch_recursively(&alias);
+        assert_eq!(runloop_thread_id(&watcher.watcher), thread_id);
+
+        std::fs::File::create_new(nested.join("first")).expect("create");
+        rx.wait_unordered([expected(alias.join("nested/first")).create_file()]);
+
+        watcher.watch_nonrecursively(&alias);
+        assert_eq!(runloop_thread_id(&watcher.watcher), thread_id);
+        assert!(
+            watcher
+                .watcher
+                .watched_paths()
+                .expect("watched paths")
+                .contains(&WatchedPath::new(
+                    alias.clone(),
+                    RecursiveMode::NonRecursive
+                ))
+        );
+
+        std::fs::File::create_new(child.join("immediate")).expect("create");
+        std::fs::File::create_new(nested.join("second")).expect("create");
+        rx.wait_unordered([
+            expected(alias.join("immediate")).create_file(),
+            // The non-recursive alias no longer matches deeper events, but the
+            // original recursive root still covers them.
+            expected(nested.join("second")).create_file(),
+        ]);
+    }
+
+    #[test]
+    fn non_recursive_parent_does_not_skip_stream_restart() {
+        let tmpdir = testdir();
+        let child = tmpdir.path().join("child");
+        let nested = child.join("nested");
+        std::fs::create_dir_all(&nested).expect("create dirs");
+
+        let (mut watcher, mut rx) = watcher();
+        watcher.watch_nonrecursively(&tmpdir);
+        let thread_id = runloop_thread_id(&watcher.watcher);
+        watcher.watch_recursively(&child);
+        assert_ne!(runloop_thread_id(&watcher.watcher), thread_id);
+
+        let path = nested.join("entry");
+        std::fs::File::create_new(&path).expect("create");
+        rx.wait_unordered([expected(path).create_file()]);
+    }
+
+    #[test]
+    fn failed_watch_keeps_stream_running() {
+        let tmpdir = testdir();
+        let (mut watcher, mut rx) = watcher();
+        watcher.watch_recursively(&tmpdir);
+        let thread_id = runloop_thread_id(&watcher.watcher);
+
+        let err = watcher
+            .watcher
+            .watch(&tmpdir.path().join("missing"), RecursiveMode::Recursive)
+            .expect_err("watch missing path");
+        assert!(matches!(err.kind, ErrorKind::PathNotFound));
+        assert_eq!(runloop_thread_id(&watcher.watcher), thread_id);
+
+        let path = tmpdir.path().join("entry");
+        std::fs::File::create_new(&path).expect("create");
         rx.wait_unordered([expected(path).create_file()]);
     }
 
@@ -1153,13 +2293,15 @@ mod tests {
         }
 
         unsafe extern "C-unwind" fn hammer_source(info: *mut std::ffi::c_void) {
-            let Some(hammer) = (info as *const SourceHammer).as_ref() else {
+            // SAFETY: The boxed SourceHammer stays alive until the runloop has stopped.
+            let Some(hammer) = (unsafe { (info as *const SourceHammer).as_ref() }) else {
                 return;
             };
             hammer.fires.fetch_add(1, Ordering::Relaxed);
 
             // Signal the source again so the runloop has more work to do.
-            let Some(source) = (hammer.source as *const cf::CFRunLoopSource).as_ref() else {
+            // SAFETY: The source is retained for the entire time the runloop can call us.
+            let Some(source) = (unsafe { hammer.source.as_ref() }) else {
                 return;
             };
             source.signal();
@@ -1220,108 +2362,6 @@ mod tests {
         // sensitive on some systems. Dropping the last reference to the runloop will release it.
     }
 
-    // Regression test for a lost `CFRunLoopStop`: stopping is a no-op while the
-    // runloop thread is between publishing its handles and actually entering
-    // `CFRunLoopRun`, so a single stop could leave the thread parked forever and
-    // deadlock the join in `stop()`. Rapid watch/unwatch cycles maximize pressure
-    // on that window.
-    #[test]
-    fn rapid_watch_unwatch_does_not_hang() {
-        use std::sync::mpsc;
-
-        let tmpdir = tempfile::tempdir().unwrap();
-        let dir_a = tmpdir.path().join("a");
-        let dir_b = tmpdir.path().join("b");
-        std::fs::create_dir(&dir_a).expect("create_dir a");
-        std::fs::create_dir(&dir_b).expect("create_dir b");
-
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let stress_thread = thread::spawn(move || {
-            let (tx, _rx) = mpsc::channel::<crate::Result<Event>>();
-            let mut watcher = FsEventWatcher::new(tx, Default::default()).unwrap();
-            for _ in 0..500 {
-                // Errors are tolerated: under load (e.g. the 4096-path test running
-                // concurrently) fseventsd transiently refuses stream starts even for
-                // tiny path sets. The property under test is purely that none of
-                // these operations hangs.
-                let _ = watcher.watch(&dir_a, RecursiveMode::NonRecursive);
-                let _ = watcher.watch(&dir_b, RecursiveMode::NonRecursive);
-                let _ = watcher.unwatch(&dir_a);
-                let _ = watcher.unwatch(&dir_b);
-            }
-            let _ = done_tx.send(());
-        });
-
-        done_rx
-            .recv_timeout(Duration::from_secs(120))
-            .expect("rapid watch/unwatch timed out (lost CFRunLoopStop?)");
-        stress_thread.join().expect("stress thread to shut down");
-    }
-
-    // Deterministic test of the race window above: a stop source signaled
-    // before `CFRunLoopRun` is entered must still stop the loop, because
-    // source signals stay pending until the loop processes them.
-    #[test]
-    fn stop_source_signaled_before_runloop_run_still_stops_loop() {
-        use std::sync::mpsc;
-
-        struct CFSendWrapper<T: cf::Type>(cf::CFRetained<T>);
-        unsafe impl<T: cf::Type> Send for CFSendWrapper<T> {}
-
-        let (handles_tx, handles_rx) = mpsc::channel();
-        let (signaled_tx, signaled_rx) = mpsc::channel::<()>();
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-
-        let loop_thread = thread::spawn(move || {
-            let cur_runloop = cf::CFRunLoop::current().expect("current runloop");
-
-            let mut stop_source_context = cf::CFRunLoopSourceContext {
-                version: 0,
-                info: ptr::null_mut(),
-                retain: None,
-                release: None,
-                copyDescription: None,
-                equal: None,
-                hash: None,
-                schedule: None,
-                cancel: None,
-                perform: Some(stop_runloop_perform),
-            };
-            let stop_source = unsafe {
-                cf::CFRunLoopSource::new(cf::kCFAllocatorDefault, 0, &mut stop_source_context)
-                    .expect("stop source to be created")
-            };
-            let mode = unsafe { cf::kCFRunLoopDefaultMode.expect("default runloop mode") };
-            cur_runloop.add_source(Some(&stop_source), Some(mode));
-
-            handles_tx
-                .send((
-                    CFSendWrapper(cur_runloop),
-                    CFSendWrapper(stop_source.clone()),
-                ))
-                .expect("send runloop handles");
-
-            signaled_rx
-                .recv()
-                .expect("wait for the stop source to be signaled");
-
-            cf::CFRunLoop::run();
-
-            stop_source.invalidate();
-            let _ = done_tx.send(());
-        });
-
-        let (runloop, stop_source) = handles_rx.recv().expect("receive runloop handles");
-        stop_source.0.signal();
-        runloop.0.wake_up();
-        signaled_tx.send(()).expect("release the loop thread");
-
-        done_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("CFRunLoopRun did not exit; pre-run stop source signal was lost");
-        loop_thread.join().expect("loop thread to shut down");
-    }
-
     #[test]
     fn test_fsevent_watcher_drop() {
         use super::*;
@@ -1358,12 +2398,24 @@ mod tests {
         check_send::<StreamContextInfo>();
     }
 
-    /// Drives `callback_impl` with the given watch table and raw `(path, flags)` events,
-    /// returning everything it delivered. Paths are bytes because FSEvents reports
-    /// whatever the filesystem holds, which need not be UTF-8.
+    /// Invokes `callback_impl` with IDs newer than the watches built by [`watch_info`].
+    /// Paths are bytes to support non-UTF-8 names.
     fn run_callback(
         recursive_info: HashMap<PathBuf, WatchInfo>,
         events: &[(&[u8], u32)],
+    ) -> Vec<crate::Result<Event>> {
+        let events: Vec<_> = events
+            .iter()
+            .zip(1..)
+            .map(|(&(path, flags), id)| (path, flags, id))
+            .collect();
+        run_callback_with_ids(recursive_info, &events)
+    }
+
+    /// [`run_callback`] for raw `(path, flags, id)` events.
+    fn run_callback_with_ids(
+        recursive_info: HashMap<PathBuf, WatchInfo>,
+        events: &[(&[u8], u32, fs::FSEventStreamEventId)],
     ) -> Vec<crate::Result<Event>> {
         use std::ffi::CString;
         use std::ptr;
@@ -1373,28 +2425,27 @@ mod tests {
 
         let context = Box::new(StreamContextInfo {
             event_handler,
-            recursive_info,
+            recursive_info: Arc::new(Mutex::new(recursive_info)),
             event_kinds: EventKindMask::ALL,
+            stop_flag: Arc::default(),
         });
         let context_ptr = Box::into_raw(context) as *mut libc::c_void;
 
         let c_paths: Vec<CString> = events
             .iter()
-            .map(|(path, _)| CString::new(*path).expect("cstring"))
+            .map(|(path, ..)| CString::new(*path).expect("cstring"))
             .collect();
         let path_ptrs: Vec<_> = c_paths.iter().map(|p| p.as_ptr()).collect();
         let event_paths = NonNull::new(path_ptrs.as_ptr() as *mut libc::c_void).unwrap();
 
         let flags_arr: Vec<fs::FSEventStreamEventFlags> = events
             .iter()
-            .map(|(_, flags)| *flags as fs::FSEventStreamEventFlags)
+            .map(|(_, flags, _)| *flags as fs::FSEventStreamEventFlags)
             .collect();
         let event_flags =
             NonNull::new(flags_arr.as_ptr() as *mut fs::FSEventStreamEventFlags).unwrap();
 
-        let ids_arr: Vec<fs::FSEventStreamEventId> = (0..events.len())
-            .map(|i| i as fs::FSEventStreamEventId)
-            .collect();
+        let ids_arr: Vec<fs::FSEventStreamEventId> = events.iter().map(|(.., id)| *id).collect();
         let event_ids = NonNull::new(ids_arr.as_ptr() as *mut fs::FSEventStreamEventId).unwrap();
 
         let res = std::panic::catch_unwind(|| unsafe {
@@ -1416,6 +2467,164 @@ mod tests {
     }
 
     #[test]
+    fn callback_impl_delivers_rescan_for_ancestor_recovery_paths() {
+        let mut recursive_info = HashMap::new();
+        recursive_info.insert(
+            PathBuf::from("/watched/a"),
+            WatchInfo {
+                reported_path: PathBuf::from("/watched/a"),
+                ..watch_info(true)
+            },
+        );
+        recursive_info.insert(
+            PathBuf::from("/watched/b"),
+            WatchInfo {
+                reported_path: PathBuf::from("/watched/b"),
+                ..watch_info(false)
+            },
+        );
+
+        let recovery_flags = [
+            StreamFlags::MUST_SCAN_SUBDIRS.bits(),
+            (StreamFlags::MUST_SCAN_SUBDIRS | StreamFlags::USER_DROPPED).bits(),
+            (StreamFlags::MUST_SCAN_SUBDIRS | StreamFlags::KERNEL_DROPPED).bits(),
+        ];
+        for flags in recovery_flags {
+            for path in [
+                b"/watched/a".as_slice(),
+                b"/watched".as_slice(),
+                b"/".as_slice(),
+            ] {
+                let events = run_callback(recursive_info.clone(), &[(path, flags)]);
+                let path_buf = PathBuf::from(std::str::from_utf8(path).unwrap());
+                assert!(
+                    events.iter().any(|event| {
+                        let event = event.as_ref().expect("callback event");
+                        event.need_rescan() && event.paths == [path_buf.clone()]
+                    }),
+                    "missing rescan for {} flags {flags:#x}: {events:?}",
+                    String::from_utf8_lossy(path)
+                );
+            }
+        }
+
+        let ordinary = (StreamFlags::ITEM_MODIFIED | StreamFlags::IS_FILE).bits();
+        for (path, expected) in [
+            (b"/watched".as_slice(), false),
+            (b"/".as_slice(), false),
+            (b"/watched/a/deep/file".as_slice(), true),
+            (b"/watched/b/file".as_slice(), true),
+            (b"/watched/b/deep/file".as_slice(), false),
+        ] {
+            let events = run_callback(recursive_info.clone(), &[(path, ordinary)]);
+            assert_eq!(
+                !events.is_empty(),
+                expected,
+                "ordinary path {}",
+                String::from_utf8_lossy(path)
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !event.as_ref().expect("callback event").need_rescan())
+            );
+        }
+    }
+
+    #[test]
+    fn callback_drops_events_from_before_the_watch() {
+        let watch = |user_data, since, deep_since| WatchInfo {
+            user_data: Some(user_data),
+            since,
+            deep_since,
+            ..watch_info(true)
+        };
+        let recursive_info = HashMap::from([
+            // Watched non-recursively at 10 and made recursive at 20.
+            (PathBuf::from("/watched"), watch(1, 10, 20)),
+            (PathBuf::from("/watched/nested"), watch(2, 30, 30)),
+        ]);
+        let created = (StreamFlags::ITEM_CREATED | StreamFlags::IS_FILE).bits();
+        // None means the event is dropped; Some identifies the receiving watch.
+        let cases: [(&[u8], u32, fs::FSEventStreamEventId, Option<u64>); 13] = [
+            // Events must be strictly newer than the watch.
+            (b"/watched/file", created, 9, None),
+            (b"/watched/file", created, 10, None),
+            (b"/watched/file", created, 11, Some(1)),
+            // Newly added recursive coverage has its own boundary.
+            (b"/watched/deep/file", created, 20, None),
+            (b"/watched/deep/file", created, 21, Some(1)),
+            // Older events still reach the recursive ancestor.
+            (b"/watched/nested", created, 30, Some(1)),
+            (b"/watched/nested", created, 31, Some(2)),
+            (b"/watched/nested/file", created, 20, None),
+            (b"/watched/nested/file", created, 30, Some(1)),
+            (b"/watched/nested/file", created, 31, Some(2)),
+            // Root changes and rescan notices bypass the ID check.
+            (
+                b"/watched/nested",
+                StreamFlags::ROOT_CHANGED.bits(),
+                0,
+                Some(2),
+            ),
+            (
+                b"/watched/nested",
+                StreamFlags::MUST_SCAN_SUBDIRS.bits(),
+                1,
+                Some(2),
+            ),
+            (b"/watched", StreamFlags::HISTORY_DONE.bits(), 0, None),
+        ];
+        for (path, flags, id, expected) in cases {
+            let delivered: Vec<_> =
+                run_callback_with_ids(recursive_info.clone(), &[(path, flags, id)])
+                    .into_iter()
+                    .map(|event| event.unwrap().user_data())
+                    .collect();
+            assert_eq!(
+                delivered,
+                Vec::from_iter(expected.map(Some)),
+                "{} at {id}",
+                String::from_utf8_lossy(path)
+            );
+        }
+    }
+
+    #[test]
+    fn callback_user_data_identifies_events_and_watch_specific_rescans() {
+        let mut info = watch_info(true);
+        info.user_data = Some(42);
+        let recursive_info = HashMap::from([
+            (PathBuf::from("/watched"), info),
+            (PathBuf::from("/watched/nested"), watch_info(true)),
+        ]);
+        let events: Vec<_> = run_callback(
+            recursive_info,
+            &[
+                (
+                    b"/watched/file",
+                    (StreamFlags::ITEM_CREATED | StreamFlags::IS_FILE).bits(),
+                ),
+                (b"/watched", StreamFlags::MUST_SCAN_SUBDIRS.bits()),
+                (b"/", StreamFlags::MUST_SCAN_SUBDIRS.bits()),
+                (
+                    b"/watched/nested/file",
+                    (StreamFlags::ITEM_CREATED | StreamFlags::IS_FILE).bits(),
+                ),
+            ],
+        )
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+        assert_eq!(
+            events.iter().map(Event::user_data).collect::<Vec<_>>(),
+            [Some(42), Some(42), None, None]
+        );
+        assert!(events[1].need_rescan());
+        assert!(events[2].need_rescan());
+    }
+
+    #[test]
     fn callback_impl_handles_non_utf8_paths_without_panicking() {
         use std::os::unix::ffi::OsStrExt;
 
@@ -1423,8 +2632,8 @@ mod tests {
         recursive_info.insert(
             PathBuf::from("/tmp"),
             WatchInfo {
-                is_recursive: true,
                 reported_path: PathBuf::from("/tmp"),
+                ..watch_info(true)
             },
         );
 
@@ -1464,8 +2673,8 @@ mod tests {
         recursive_info.insert(
             PathBuf::from("/tmp"),
             WatchInfo {
-                is_recursive: true,
                 reported_path: PathBuf::from("/tmp"),
+                ..watch_info(true)
             },
         );
 
@@ -1548,7 +2757,7 @@ mod tests {
                 watch_result,
                 Err(Error {
                     kind: ErrorKind::PathNotFound,
-                    paths: _
+                    ..
                 })
             ),
             "actual: {watch_result:#?}"
@@ -1560,7 +2769,7 @@ mod tests {
                 unwatch_result,
                 Err(Error {
                     kind: ErrorKind::WatchNotFound,
-                    paths: _
+                    ..
                 })
             ),
             "actual: {unwatch_result:#?}"
@@ -1975,58 +3184,417 @@ mod tests {
         );
     }
 
-    // Replaces a test that watched 4097 paths to provoke an `FSEventStreamStart` failure
-    // (https://github.com/fsnotify/fsevents/issues/48). That path count is exactly what
-    // closes fd 0, so the test corrupted the process it ran in and needed a `catch_unwind`
-    // around its own cleanup to stay green.
     #[test]
-    fn refuses_more_paths_than_fsevents_can_carry() {
-        let budget = fsevents_path_budget().expect("path budget");
-        if budget > 4096 {
-            eprintln!("skipping: RLIMIT_NOFILE leaves a budget of {budget} paths");
-            return;
+    fn failed_replacement_preserves_registrations_and_delivery() {
+        unsafe extern "C-unwind" fn fail_start(_: fs::FSEventStreamRef) -> bool {
+            false
         }
 
-        let tmpdir = testdir();
-        let (mut watcher, _rx) = watcher();
-        watcher.watcher.flags |= fs::kFSEventStreamCreateFlagWatchRoot;
-
-        let mut paths = Vec::new();
-        for i in 0..=budget {
-            let path = tmpdir.path().join(format!("dir_{i}"));
-            std::fs::create_dir(&path).expect("create_dir");
-            paths.push(PathOp::Watch(
-                path,
-                WatchPathConfig::new(RecursiveMode::NonRecursive),
-            ));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        let c = root.join("c");
+        for path in [&a, &b, &c] {
+            std::fs::create_dir(path).unwrap();
         }
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        watcher.watch(&a, RecursiveMode::Recursive).unwrap();
+        watcher.watch(&b, RecursiveMode::Recursive).unwrap();
+        let thread_id = runloop_thread_id(&watcher);
+        let before = watched(&watcher);
+        watcher.start_stream = fail_start;
+        let error = watcher.watch(&c, RecursiveMode::Recursive).unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::FsEventStreamStart));
+        let error = watcher.unwatch(&a).unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::FsEventStreamStart));
+        let error = watcher
+            .update_paths(vec![
+                PathOp::unwatch(&a),
+                PathOp::watch_recursive(&c),
+                PathOp::watch_non_recursive(&c),
+            ])
+            .unwrap_err();
+        assert!(matches!(error.source.kind, ErrorKind::FsEventStreamStart));
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        assert_eq!(watched(&watcher), before);
+        let path = a.join("still watched");
+        std::fs::write(&path, "").unwrap();
+        wait_for_path(&rx, &path);
 
-        let err = watcher
-            .watcher
-            .update_paths(paths)
-            .expect_err("watching more paths than the budget must fail");
-        assert!(
-            matches!(err.source.kind, ErrorKind::MaxFilesWatch),
-            "expected MaxFilesWatch, got {err:?}"
-        );
+        watcher.start_stream = fs::FSEventStreamStart;
+        watcher.watch(&c, RecursiveMode::Recursive).unwrap();
+        assert_ne!(runloop_thread_id(&watcher), thread_id);
+        let path = c.join("retried");
+        std::fs::write(&path, "").unwrap();
+        wait_for_path(&rx, &path);
+    }
+
+    #[test]
+    fn default_streams_do_not_use_the_watch_root_budget() {
+        let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+        watcher.reserve_roots(usize::MAX).unwrap();
+        assert_eq!(watcher.path_reservation.path_count, 0);
     }
 
     #[test]
     fn path_budget_is_shared_across_live_streams() {
         static ACTIVE_PATHS: AtomicUsize = AtomicUsize::new(0);
+        let mut first = FseventsPathReservation::new(&ACTIVE_PATHS);
+        let mut second = FseventsPathReservation::new(&ACTIVE_PATHS);
 
-        let first = FseventsPathReservation::acquire(&ACTIVE_PATHS, 15, 21)
+        first
+            .reserve(15, 21)
             .expect("first stream must fit within the budget");
-        let active_path_count = FseventsPathReservation::acquire(&ACTIVE_PATHS, 15, 21)
-            .expect_err("the combined path count must exceed the budget");
-        assert_eq!(active_path_count, 15);
+        assert_eq!(second.reserve(15, 21), Err(15));
+
+        // Replacing a stream takes only the increase, and keeps the rest meanwhile.
+        first.reserve(18, 21).expect("three more paths must fit");
+        assert_eq!(second.reserve(4, 21), Err(18));
+        assert_eq!(first.reserve(22, 21), Err(18));
+        assert_eq!(first.path_count, 18);
+
+        first.shrink_to(10);
+        second
+            .reserve(11, 21)
+            .expect("released paths must be available");
+        assert_eq!(ACTIVE_PATHS.load(Ordering::Relaxed), 21);
+
+        // A lower budget refuses the paths of a replacement stream even when
+        // no more of them have to be reserved.
+        assert_eq!(first.reserve(10, 20), Err(21));
+        assert_eq!(first.reserve(9, 19), Err(21));
+        first.reserve(9, 20).expect("one path fewer must fit");
+        assert_eq!(first.path_count, 10);
 
         drop(first);
-
-        let second = FseventsPathReservation::acquire(&ACTIVE_PATHS, 15, 21)
-            .expect("stopping the first stream must release its paths");
         drop(second);
         assert_eq!(ACTIVE_PATHS.load(Ordering::Relaxed), 0);
+    }
+
+    // The `root_limit` tests fill the path budget, which every watcher in the
+    // process shares, and pin it to that of macOS's default descriptor limit.
+    // They have to run without the other tests:
+    // `fsevent::tests::root_limit -- --ignored --test-threads=1`.
+    struct RootLimit {
+        budget: usize,
+        root: PathBuf,
+        _dir: tempfile::TempDir,
+        _limit: RestoreLimit,
+    }
+
+    impl RootLimit {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+
+            // The first stream of a process raises the soft descriptor limit, once. That
+            // is most likely CoreFoundation registering `CFSocket`, which adds 2304 to
+            // it. Run a stream through an event before pinning the limit, so that it
+            // stays pinned.
+            let (tx, rx) = mpsc::channel();
+            let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+            watcher.watch(&root, RecursiveMode::NonRecursive).unwrap();
+            let path = root.join("first_stream");
+            std::fs::write(&path, "").unwrap();
+            wait_for_path(&rx, &path);
+            drop(watcher);
+
+            let limit = RestoreLimit::lower(256);
+            Self {
+                budget: fsevents_path_budget().expect("path budget"),
+                root,
+                _dir: dir,
+                _limit: limit,
+            }
+        }
+
+        fn watcher(&self, handler: impl EventHandler) -> FsEventWatcher {
+            let mut watcher = FsEventWatcher::new(handler, Config::default()).unwrap();
+            watcher.flags |= fs::kFSEventStreamCreateFlagWatchRoot;
+            watcher
+        }
+
+        fn dirs(&self, count: usize) -> Vec<PathBuf> {
+            (0..count)
+                .map(|i| {
+                    let path = self.root.join(format!("dir_{i}"));
+                    std::fs::create_dir(&path).unwrap();
+                    path
+                })
+                .collect()
+        }
+    }
+
+    fn watched(watcher: &FsEventWatcher) -> Vec<WatchedPath> {
+        let mut watched = watcher.watched_paths().unwrap();
+        watched.sort_by(|a, b| a.path.cmp(&b.path));
+        watched
+    }
+
+    fn active_paths() -> usize {
+        ACTIVE_FSEVENTS_PATHS.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_refused_watch_keeps_the_stream_running() {
+        let limit = RootLimit::new();
+        let dirs = limit.dirs(limit.budget + 1);
+        let (last, spare) = (&dirs[limit.budget - 1], &dirs[limit.budget]);
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = limit.watcher(tx);
+        watcher
+            .update_paths(
+                dirs[..limit.budget - 1]
+                    .iter()
+                    .map(PathOp::watch_non_recursive)
+                    .collect(),
+            )
+            .unwrap();
+        watcher.watch(last, RecursiveMode::NonRecursive).unwrap();
+        let thread_id = runloop_thread_id(&watcher);
+        let before = watched(&watcher);
+
+        let config = WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(7);
+        let err = watcher.watch_with(spare, config).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::MaxFilesWatch), "{err:?}");
+        assert_eq!(err.paths, [spare.as_path()]);
+        assert_eq!(err.user_data(), Some(7));
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        assert_eq!(watched(&watcher), before);
+        assert_eq!(active_paths(), limit.budget);
+
+        for dir in [&dirs[0], last] {
+            let path = dir.join("entry");
+            std::fs::write(&path, "still watched").unwrap();
+            wait_for_path(&rx, &path);
+        }
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_lowered_below_the_stream_refuses_to_replace_it() {
+        let limit = RootLimit::new();
+        let dirs = limit.dirs(limit.budget);
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = limit.watcher(tx);
+        watcher
+            .update_paths(dirs.iter().map(PathOp::watch_non_recursive).collect())
+            .unwrap();
+        let thread_id = runloop_thread_id(&watcher);
+        let before = watched(&watcher);
+
+        // One path short of the stream that an unwatch would leave.
+        let lowered = RestoreLimit::lower((12 * (limit.budget - 1) - 1) as libc::rlim_t);
+        let single = watcher.unwatch(&dirs[0]);
+        let batch = watcher.update_paths(vec![PathOp::unwatch(&dirs[0])]);
+        drop(lowered);
+        let err = single.unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::MaxFilesWatch), "{err:?}");
+        let err = batch.unwrap_err();
+        assert!(
+            matches!(err.source.kind, ErrorKind::MaxFilesWatch),
+            "{err:?}"
+        );
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        assert_eq!(watched(&watcher), before);
+        assert_eq!(active_paths(), limit.budget);
+
+        let path = dirs[0].join("entry");
+        std::fs::write(&path, "still watched").unwrap();
+        wait_for_path(&rx, &path);
+
+        watcher.unwatch(&dirs[0]).unwrap();
+        assert_eq!(active_paths(), limit.budget - 1);
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_refuses_to_uncover_nested_watches() {
+        let limit = RootLimit::new();
+        let children = limit.dirs(limit.budget + 1);
+        let nested = children[0].join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = limit.watcher(tx);
+        let mut ops = vec![PathOp::Watch(
+            limit.root.clone(),
+            WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(1),
+        )];
+        ops.extend(children.iter().map(PathOp::watch_non_recursive));
+        watcher.update_paths(ops).unwrap();
+        assert_eq!(active_paths(), 1);
+        let thread_id = runloop_thread_id(&watcher);
+        let before = watched(&watcher);
+
+        // Each of these would make a stream root of every child.
+        let err = watcher
+            .watch(&limit.root, RecursiveMode::NonRecursive)
+            .unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::MaxFilesWatch), "{err:?}");
+        let err = watcher.unwatch(&limit.root).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::MaxFilesWatch), "{err:?}");
+        assert_eq!(err.paths, [limit.root.as_path()]);
+        let err = watcher
+            .update_paths(vec![
+                PathOp::unwatch(&limit.root),
+                PathOp::unwatch(&children[0]),
+            ])
+            .unwrap_err();
+        assert!(
+            matches!(err.source.kind, ErrorKind::MaxFilesWatch),
+            "{err:?}"
+        );
+        assert!(matches!(&err.origin, Some(PathOp::Unwatch(path)) if *path == limit.root));
+        assert_eq!(err.remaining.len(), 1);
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        assert_eq!(watched(&watcher), before);
+        assert_eq!(active_paths(), 1);
+
+        // Only the root reports this path, and only while it is still recursive.
+        let path = nested.join("entry");
+        std::fs::write(&path, "still recursive").unwrap();
+        assert_eq!(wait_for_path(&rx, &path).user_data(), Some(1));
+
+        // With one child fewer, the rest fit exactly.
+        watcher
+            .update_paths(vec![
+                PathOp::unwatch(&children[0]),
+                PathOp::unwatch(&limit.root),
+            ])
+            .unwrap();
+        assert_eq!(active_paths(), limit.budget);
+        let path = children[1].join("entry");
+        std::fs::write(&path, "now a stream root").unwrap();
+        wait_for_path(&rx, &path);
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_batch_keeps_the_operations_before_the_refused_one() {
+        let limit = RootLimit::new();
+        let dirs = limit.dirs(limit.budget + 2);
+        let refused = &dirs[limit.budget];
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = limit.watcher(tx);
+        watcher
+            .watch(&dirs[0], RecursiveMode::NonRecursive)
+            .unwrap();
+
+        let ops = dirs[1..]
+            .iter()
+            .zip(1..)
+            .map(|(dir, id)| {
+                let config = WatchPathConfig::new(RecursiveMode::NonRecursive).with_user_data(id);
+                PathOp::Watch(dir.clone(), config)
+            })
+            .collect();
+        let err = watcher.update_paths(ops).unwrap_err();
+        assert!(
+            matches!(err.source.kind, ErrorKind::MaxFilesWatch),
+            "{err:?}"
+        );
+        assert_eq!(err.source.paths, [refused.as_path()]);
+        assert_eq!(err.source.user_data(), Some(limit.budget as u64));
+        assert_eq!(
+            err.origin.as_ref().map(PathOp::as_path),
+            Some(refused.as_path())
+        );
+        assert_eq!(
+            err.remaining
+                .iter()
+                .map(PathOp::as_path)
+                .collect::<Vec<_>>(),
+            [dirs[limit.budget + 1].as_path()]
+        );
+        let mut applied = dirs[..limit.budget].to_vec();
+        applied.sort();
+        assert_eq!(
+            watched(&watcher)
+                .into_iter()
+                .map(|watched| watched.path)
+                .collect::<Vec<_>>(),
+            applied
+        );
+        assert_eq!(active_paths(), limit.budget);
+        for dir in [&dirs[0], &dirs[limit.budget - 1]] {
+            let path = dir.join("entry");
+            std::fs::write(&path, "watched").unwrap();
+            wait_for_path(&rx, &path);
+        }
+
+        // The limit applies after each operation, in order.
+        let err = watcher
+            .update_paths(vec![
+                PathOp::watch_non_recursive(refused),
+                PathOp::unwatch(&dirs[0]),
+            ])
+            .unwrap_err();
+        assert!(
+            matches!(err.source.kind, ErrorKind::MaxFilesWatch),
+            "{err:?}"
+        );
+        assert_eq!(err.remaining.len(), 1);
+        watcher
+            .update_paths(vec![
+                PathOp::unwatch(&dirs[0]),
+                PathOp::watch_non_recursive(refused),
+            ])
+            .unwrap();
+        assert_eq!(active_paths(), limit.budget);
+        let path = refused.join("entry");
+        std::fs::write(&path, "watched").unwrap();
+        wait_for_path(&rx, &path);
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_is_shared_and_held_while_a_stream_is_replaced() {
+        let limit = RootLimit::new();
+        let dirs = limit.dirs(limit.budget + 1);
+        let (last, spare) = (&dirs[limit.budget - 1], &dirs[limit.budget]);
+        let (tx, rx) = mpsc::channel();
+        let mut first = limit.watcher(tx);
+        first
+            .update_paths(
+                dirs[..limit.budget - 1]
+                    .iter()
+                    .map(PathOp::watch_non_recursive)
+                    .collect(),
+            )
+            .unwrap();
+        let mut second = limit.watcher(|_| {});
+
+        // `first` reserves the path it adds before it stops its stream, so `second`
+        // cannot take it while that stream is being replaced.
+        let resume = pause_runloop(&first);
+        let stop_flag = first.runloop.as_ref().unwrap().stop_flag.clone();
+        thread::scope(|scope| {
+            scope.spawn(|| first.watch(last, RecursiveMode::NonRecursive).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let result = second.watch(spare, RecursiveMode::NonRecursive);
+            resume.send(()).expect("resume runloop");
+            assert!(matches!(result.unwrap_err().kind, ErrorKind::MaxFilesWatch));
+        });
+        assert_eq!(active_paths(), limit.budget);
+
+        // Paths that one watcher gives back are available to the other.
+        first.unwatch(&dirs[0]).unwrap();
+        second.watch(spare, RecursiveMode::NonRecursive).unwrap();
+        assert_eq!(active_paths(), limit.budget);
+        let path = last.join("entry");
+        std::fs::write(&path, "watched").unwrap();
+        wait_for_path(&rx, &path);
+
+        drop(first);
+        assert_eq!(active_paths(), 1);
+        drop(second);
+        assert_eq!(active_paths(), 0);
     }
 
     #[test]
@@ -2055,5 +3623,103 @@ mod tests {
         }
 
         rx.ensure_empty();
+    }
+
+    // The runloop thread waits until an event or `stop()`; it used to time out every 0.5 s to
+    // recheck its stop flag. No runloop thread of this process may time out, so the count is
+    // not kept per watcher.
+    #[test]
+    fn an_idle_runloop_does_not_time_out() {
+        let tmpdir = testdir();
+        let (mut watcher, _rx) = watcher();
+        watcher.watch_recursively(&tmpdir);
+        thread::sleep(Duration::from_millis(1600));
+        assert_eq!(RUNLOOP_TIMEOUTS.load(Ordering::Relaxed), 0);
+    }
+
+    // A stop that comes before the runloop thread enters its runloop is not lost (#942): the
+    // stop source stays signaled until the runloop performs it.
+    #[test]
+    fn stopping_right_after_starting_never_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("inner")).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        for _ in 0..4 {
+            let root = root.clone();
+            let done = done_tx.clone();
+            thread::spawn(move || {
+                for _ in 0..150 {
+                    let (mut watcher, _rx) = watcher();
+                    watcher.watch_nonrecursively(&root);
+                    // The first watch does not cover this one, so it replaces the first stream
+                    // right after that started.
+                    watcher.watch_recursively(root.join("inner"));
+                    drop(watcher);
+                }
+                done.send(()).unwrap();
+            });
+        }
+        // A thread that panicked sends nothing: do not wait for it.
+        drop(done_tx);
+        for _ in 0..4 {
+            done_rx
+                .recv_timeout(Duration::from_secs(120))
+                .expect("a watcher hung while stopping");
+        }
+    }
+
+    // An event handler may run the runloop itself. A stop that comes meanwhile ends that inner
+    // run, so the stop flag is set while the runloop thread's own run goes on. The end of the
+    // callback stops it.
+    #[test]
+    fn a_callback_stops_the_runloop_once_a_stop_was_requested() {
+        // Calls the stream's callback without events: only its end matters here.
+        unsafe extern "C-unwind" fn perform(info: *mut libc::c_void) {
+            let none = NonNull::dangling();
+            unsafe { callback(ptr::null(), info, 0, none, none.cast(), none.cast()) };
+        }
+
+        let tmpdir = testdir();
+        let (mut watcher, _rx) = watcher();
+        watcher.watch_recursively(&tmpdir);
+        let handle = (watcher.watcher.runloop.as_ref()).expect("running watcher");
+
+        let event_handler: Arc<Mutex<dyn EventHandler>> =
+            Arc::new(Mutex::new(|_: crate::Result<Event>| {}));
+        let info = Box::new(StreamContextInfo {
+            event_handler,
+            recursive_info: Arc::default(),
+            event_kinds: EventKindMask::ALL,
+            stop_flag: handle.stop_flag.clone(),
+        });
+        // The source owns its context and is released along with the runloop.
+        let mut context = cf::CFRunLoopSourceContext {
+            version: 0,
+            info: Box::into_raw(info).cast(),
+            retain: None,
+            release: Some(release_context),
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(perform),
+        };
+        // SAFETY: `context` is valid for the call; the source copies it.
+        let source = unsafe { cf::CFRunLoopSource::new(None, 0, &mut context) }.expect("source");
+        (handle.runloop).add_source(Some(&source), unsafe { cf::kCFRunLoopDefaultMode });
+
+        // As after an inner run that took the stop: the flag is set, the runloop is not stopped.
+        handle.stop_flag.store(true, Ordering::Release);
+        source.signal();
+        handle.runloop.wake_up();
+        assert!(
+            sleep_until(
+                || handle.thread_handle.is_finished(),
+                Duration::from_secs(10)
+            ),
+            "the runloop thread did not stop"
+        );
     }
 }
