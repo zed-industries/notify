@@ -3,6 +3,7 @@ Examples for notify and the debouncers.
 ### Notify
 
 - **monitor_raw** basic example for using notify
+- **watch_handlers** route events and errors to individual handlers using watch IDs
 - **async_monitor** example for using `futures::channel` to receive events in async code
 - **poll_sysfs** example for observing linux `/sys` events using PollWatcher and the hashing mode
 - **watcher_kind** example for detecting the kind of watcher used and running specific configurations
@@ -13,7 +14,7 @@ Examples for notify and the debouncers.
 ### Notify Debouncer Full (debouncer)
 
 - **monitor_debounced** basic usage example for the debouncer
-- **debouncer_full** advanced usage accessing the internal file ID cache
+- **debouncer_full** configure the debouncer and its backend event mask
 
 ### Debouncer Mini (mini debouncer)
 

@@ -1,6 +1,6 @@
 [package]
 name = "notify-debouncer-full"
-version = "0.8.0-rc.2"
+version = "0.8.0"
 description = "notify event debouncer optimized for ease of use"
 documentation = "https://docs.rs/notify-debouncer-full"
 authors = ["Daniel Faust <hessijames@gmail.com>"]
@@ -12,6 +12,10 @@ edition.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[package.metadata.docs.rs]
+features = ["crossbeam-channel", "flume", "futures", "serde", "tokio", "web-time"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["macos_fsevent"]
 serde = ["notify-types/serde"]
@@ -20,6 +24,7 @@ crossbeam-channel = ["dep:crossbeam-channel", "notify/crossbeam-channel"]
 flume = ["dep:flume", "notify/flume"]
 macos_fsevent = ["notify/macos_fsevent"]
 macos_kqueue = ["notify/macos_kqueue"]
+freebsd_inotify = ["notify/freebsd_inotify"]
 serialization-compat-6 = ["notify/serialization-compat-6"]
 tokio = ["dep:tokio"]
 futures = ["dep:futures"]
@@ -41,6 +46,5 @@ pretty_assertions.workspace = true
 rstest.workspace = true
 serde.workspace = true
 deser-hjson.workspace = true
-rand.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, default-features = true, features = ["time", "rt", "macros"] }

@@ -1,6 +1,6 @@
 [package]
 name = "notify-types"
-version = "2.1.0"
+version = "2.3.1"
 description = "Types used by the notify crate"
 documentation = "https://docs.rs/notify-types"
 readme = "../README.md"
@@ -12,6 +12,10 @@ rust-version.workspace = true
 edition.workspace = true
 homepage.workspace = true
 repository.workspace = true
+
+[package.metadata.docs.rs]
+features = ["serde", "web-time"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 serialization-compat-6 = []

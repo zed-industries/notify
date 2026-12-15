@@ -1,6 +1,6 @@
 [package]
 name = "notify-debouncer-mini"
-version = "0.7.0"
+version = "0.8.0"
 description = "notify mini debouncer for events"
 documentation = "https://docs.rs/notify-debouncer-mini"
 authors = ["Aron Heinecke <Ox0p54r36@t-online.de>"]
@@ -12,6 +12,10 @@ edition.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[package.metadata.docs.rs]
+features = ["crossbeam-channel", "flume", "futures", "serde", "tokio"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["macos_fsevent"]
 serde = ["notify-types/serde"]
@@ -19,6 +23,7 @@ crossbeam-channel = ["dep:crossbeam-channel", "notify/crossbeam-channel"]
 flume = ["dep:flume", "notify/flume"]
 macos_fsevent = ["notify/macos_fsevent"]
 macos_kqueue = ["notify/macos_kqueue"]
+freebsd_inotify = ["notify/freebsd_inotify"]
 serialization-compat-6 = ["notify/serialization-compat-6"]
 tokio = ["dep:tokio"]
 futures = ["dep:futures"]
@@ -29,9 +34,9 @@ notify-types.workspace = true
 crossbeam-channel = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
 log.workspace = true
-tempfile.workspace = true
 futures = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, default-features = true, features = ["time", "rt", "macros"]}

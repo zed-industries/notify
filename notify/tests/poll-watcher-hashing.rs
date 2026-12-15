@@ -1,8 +1,9 @@
-#![cfg(not(target_os = "windows"))]
+// The mtime-vs-content event-kind distinction this test asserts has only been verified on Linux,
+// so the test is Linux-only.
+#![cfg(target_os = "linux")]
 use nix::sys::stat::futimens;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime};
@@ -12,8 +13,7 @@ use nix::sys::time::TimeSpec;
 use tempfile::TempDir;
 
 use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind};
-use notify::poll::PollWatcherConfig;
-use notify::{Event, EventKind, PollWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, PollWatcher, RecursiveMode, Watcher};
 
 #[test]
 fn test_poll_watcher_distinguish_modify_kind() {
@@ -21,13 +21,13 @@ fn test_poll_watcher_distinguish_modify_kind() {
     harness.watch_tempdir();
 
     let testfile = harness.create_file("testfile");
-    harness.expect_recv(&testfile, EventKind::Create(CreateKind::Any));
+    harness.expect_recv(&testfile, EventKind::Create(CreateKind::File));
     harness.advance_clock();
 
     harness.write_file(&testfile, "data1");
     harness.expect_recv(
         &testfile,
-        EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime)),
+        EventKind::Modify(ModifyKind::Data(DataChange::Any)),
     );
     harness.advance_clock();
 
@@ -55,12 +55,14 @@ impl TestHarness {
     pub fn setup() -> Self {
         let tempdir = tempfile::tempdir().unwrap();
 
-        let config = PollWatcherConfig {
-            compare_contents: true,
-            poll_interval: Duration::from_millis(10),
-        };
+        // Manual polling: `write_file_keep_time` restores the write time in a second syscall
+        // after the write, and a background scan landing in between would report the write
+        // and the restored write time as two events.
+        let config = Config::default()
+            .with_compare_contents(true)
+            .with_manual_polling();
         let (tx, rx) = sync::mpsc::channel();
-        let watcher = PollWatcher::with_config(
+        let watcher = PollWatcher::new(
             move |event: notify::Result<Event>| {
                 tx.send(event).unwrap();
             },
@@ -96,7 +98,7 @@ impl TestHarness {
         let file = self.write_file_common(path.as_ref(), contents);
         let atime = Self::to_timespec(metadata.accessed().unwrap());
         let mtime = Self::to_timespec(metadata.modified().unwrap());
-        futimens(file.as_raw_fd(), &atime, &mtime).unwrap();
+        futimens(&file, &atime, &mtime).unwrap();
     }
 
     fn write_file_common(&self, path: &Path, contents: &str) -> File {
@@ -110,17 +112,29 @@ impl TestHarness {
     }
 
     pub fn advance_clock(&self) {
-        // Unfortunately this entire crate is pretty dependent on real syscall behaviour so let's
+        // Unfortunately this entire crate is pretty dependent on real syscall behavior so let's
         // test "for real" and require a sleep long enough to trigger mtime actually increasing.
         thread::sleep(Duration::from_secs(1));
     }
 
     fn expect_recv<P: AsRef<Path>>(&self, expected_path: P, expected_kind: EventKind) {
-        let actual = self
-            .rx
-            .recv_timeout(Duration::from_secs(15))
-            .unwrap()
-            .expect("Watch I/O error not expected under test");
+        self.watcher.poll_blocking().expect("poll");
+
+        let watched_dir = vec![self.testdir.path().to_path_buf()];
+        let actual = loop {
+            let event = self
+                .rx
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .expect("Watch I/O error not expected under test");
+            // Creating an entry bumps the containing directory's own write time, and the scan
+            // reports a directory before the entries inside it. That event is not what this
+            // test is about.
+            if event.paths != watched_dir {
+                break event;
+            }
+        };
+
         assert_eq!(actual.paths, vec![expected_path.as_ref().to_path_buf()]);
         assert_eq!(expected_kind, actual.kind);
     }

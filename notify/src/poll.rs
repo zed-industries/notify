@@ -4,15 +4,16 @@
 //! Rust stdlib APIs and should work on all of the platforms it supports.
 
 use crate::{
-    paths::{absolute_path, WatchPath},
-    unbounded, Config, Error, EventHandler, Receiver, RecursiveMode, Sender, Watcher,
+    Config, Error, EventHandler, Receiver, RecursiveMode, Sender, Watcher,
+    paths::{WatchPath, absolute_path},
+    unbounded,
 };
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::Duration,
@@ -71,16 +72,16 @@ impl ScanEventHandler for () {
 use data::{DataBuilder, WatchData};
 mod data {
     use crate::{
-        event::{CreateKind, DataChange, Event, EventKind, MetadataKind, ModifyKind, RemoveKind},
-        paths::{reported_path, WatchPath},
         EventHandler, RecursiveMode,
+        event::{CreateKind, DataChange, Event, EventKind, MetadataKind, ModifyKind, RemoveKind},
+        paths::{WatchPath, reported_path},
     };
     use notify_types::event::EventKindMask;
     use std::{
         cell::RefCell,
         collections::HashMap,
         fmt::{self, Debug},
-        fs::{self, File, Metadata},
+        fs::{self, File, FileType, Metadata},
         io::{self, Read},
         path::{Path, PathBuf},
         time::Instant,
@@ -90,10 +91,12 @@ mod data {
 
     use super::ScanEventHandler;
 
-    fn system_time_to_seconds(time: std::time::SystemTime) -> i64 {
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+    fn system_time_to_nanos(time: std::time::SystemTime) -> i128 {
         match time.duration_since(std::time::SystemTime::UNIX_EPOCH) {
-            Ok(d) => d.as_secs() as i64,
-            Err(e) => -(e.duration().as_secs() as i64),
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
         }
     }
 
@@ -149,7 +152,7 @@ mod data {
             root: WatchPath,
             is_recursive: bool,
             follow_symlinks: bool,
-        ) -> Option<WatchData> {
+        ) -> crate::Result<WatchData> {
             WatchData::new(self, root, is_recursive, follow_symlinks)
         }
 
@@ -173,6 +176,7 @@ mod data {
         // config part, won't change.
         root: PathBuf,
         requested_root: PathBuf,
+        user_data: Option<u64>,
         is_recursive: bool,
         follow_symlinks: bool,
 
@@ -191,43 +195,34 @@ mod data {
             root: WatchPath,
             is_recursive: bool,
             follow_symlinks: bool,
-        ) -> Option<Self> {
-            // If metadata read error at `root` path, it will emit
-            // a error event and stop to create the whole `WatchData`.
+        ) -> crate::Result<Self> {
+            // Creating a watch on a path that cannot be stat-ed (e.g. because it
+            // does not exist) fails the `poll_watcher.watch(root, ..)` call, so
+            // the error is reported to the caller instead of silently skipping
+            // the path. `Error::io_watch` maps `io::ErrorKind::NotFound` to
+            // `ErrorKind::PathNotFound`, matching the other backends.
             //
-            // QUESTION: inconsistent?
-            //
-            // When user try to *CREATE* a watch by `poll_watcher.watch(root, ..)`,
-            // if `root` path hit an io error, then watcher will reject to
-            // create this new watch.
-            //
-            // This may inconsistent with *POLLING* a watch. When watcher
-            // continue polling, io error at root path will not delete
-            // a existing watch. polling still working.
-            //
-            // So, consider a config file may not exists at first time but may
-            // create after a while, developer cannot watch it.
-            //
-            // FIXME: Can we always allow to watch a path, even file not
-            // found at this path?
-            if let Err(e) = fs::metadata(&root.absolute) {
-                data_builder.emitter.emit_io_err(e, Some(&root.requested));
-                return None;
-            }
+            // This is intentionally different from *POLLING* a watch: when a
+            // watched path disappears, the existing watch is kept and io errors
+            // encountered while scanning are emitted as events instead.
+            fs::metadata(&root.absolute)
+                .map_err(|e| crate::Error::io_watch(e).add_path(root.requested.clone()))?;
 
             let all_path_data = Self::scan_all_path_data(
                 data_builder,
                 root.absolute.clone(),
                 root.requested.clone(),
+                root.user_data,
                 is_recursive,
                 follow_symlinks,
                 true,
             )
             .collect();
 
-            Some(Self {
+            Ok(Self {
                 root: root.absolute,
                 requested_root: root.requested,
+                user_data: root.user_data,
                 is_recursive,
                 follow_symlinks,
                 all_path_data,
@@ -245,6 +240,7 @@ mod data {
                 data_builder,
                 self.root.clone(),
                 self.requested_root.clone(),
+                self.user_data,
                 self.is_recursive,
                 self.follow_symlinks,
                 false,
@@ -261,11 +257,14 @@ mod data {
                 };
 
                 if let Some(event_kind) = event_kind {
-                    let event = Event::new(event_kind).add_path(reported_path(
+                    let mut event = Event::new(event_kind).add_path(reported_path(
                         &self.root,
                         &self.requested_root,
                         &path,
                     ));
+                    if let Some(user_data) = self.user_data {
+                        event = event.set_user_data(user_data);
+                    }
                     data_builder.emitter.emit_ok(event);
                 }
             }
@@ -283,11 +282,14 @@ mod data {
                 let old_path_data = self.all_path_data.remove(&path);
 
                 if let Some(event_kind) = PathData::compare_to_kind(old_path_data.as_ref(), None) {
-                    let event = Event::new(event_kind).add_path(reported_path(
+                    let mut event = Event::new(event_kind).add_path(reported_path(
                         &self.root,
                         &self.requested_root,
                         &path,
                     ));
+                    if let Some(user_data) = self.user_data {
+                        event = event.set_user_data(user_data);
+                    }
                     data_builder.emitter.emit_ok(event);
                 }
             }
@@ -302,6 +304,7 @@ mod data {
             data_builder: &'_ DataBuilder,
             root: PathBuf,
             requested_root: PathBuf,
+            user_data: Option<u64>,
             is_recursive: bool,
             follow_symlinks: bool,
             // whether this is an initial scan, used only for events
@@ -316,7 +319,7 @@ mod data {
                 .follow_links(follow_symlinks)
                 .max_depth(Self::dir_scan_depth(is_recursive))
                 .into_iter()
-                .filter_map(|entry_res| match entry_res {
+                .filter_map(move |entry_res| match entry_res {
                     Ok(entry) => Some(entry),
                     Err(err) => {
                         log::warn!("walkdir error scanning {err:?}");
@@ -324,11 +327,15 @@ mod data {
                         if let Some(io_error) = err.io_error() {
                             // clone an io::Error, so we have to create a new one.
                             let new_io_error = io::Error::new(io_error.kind(), err.to_string());
-                            data_builder.emitter.emit_io_err(new_io_error, err.path());
+                            data_builder
+                                .emitter
+                                .emit_io_err(new_io_error, err.path(), user_data);
                         } else {
                             let crate_err =
                                 crate::Error::new(crate::ErrorKind::Generic(err.to_string()));
-                            data_builder.emitter.emit(Err(crate_err));
+                            data_builder
+                                .emitter
+                                .emit(Err(crate_err.set_user_data_opt(user_data)));
                         }
                         None
                     }
@@ -354,7 +361,7 @@ mod data {
                     Err(e) => {
                         // emit event.
                         let path = entry.into_path();
-                        data_builder.emitter.emit_io_err(e, Some(path));
+                        data_builder.emitter.emit_io_err(e, Some(path), user_data);
 
                         None
                     }
@@ -362,11 +369,7 @@ mod data {
         }
 
         fn dir_scan_depth(is_recursive: bool) -> usize {
-            if is_recursive {
-                usize::MAX
-            } else {
-                1
-            }
+            if is_recursive { usize::MAX } else { 1 }
         }
 
         pub(super) fn recursive_mode(&self) -> RecursiveMode {
@@ -387,8 +390,14 @@ mod data {
     /// See [`WatchData`] for more detail.
     #[derive(Debug, Clone)]
     struct PathData {
-        /// File updated time.
-        mtime: i64,
+        /// Last observed type, retained to classify removals after the path disappears.
+        file_type: FileType,
+
+        /// File updated time in nanoseconds since the Unix epoch.
+        mtime: i128,
+
+        /// Size in bytes, only available for regular files.
+        size: Option<u64>,
 
         /// Content's hash value, only available if user request compare file
         /// contents and read successful.
@@ -402,10 +411,20 @@ mod data {
         /// Create a new `PathData`.
         fn new(data_builder: &DataBuilder, meta_path: &MetaPath) -> PathData {
             let metadata = meta_path.metadata();
+            let file_type = metadata.file_type();
+            let is_file = file_type.is_file();
+            let mut mtime = metadata.modified().map_or(0, system_time_to_nanos);
+            if file_type.is_dir() {
+                // Child changes update directory mtimes. Preserve the existing second precision for
+                // directories to avoid emitting a redundant directory event for every file event.
+                mtime = mtime / NANOS_PER_SECOND * NANOS_PER_SECOND;
+            }
 
             PathData {
-                mtime: metadata.modified().map_or(0, system_time_to_seconds),
-                hash: if data_builder.compare_contents && metadata.is_file() {
+                file_type,
+                mtime,
+                size: is_file.then_some(metadata.len()),
+                hash: if is_file && data_builder.compare_contents {
                     content_hash(meta_path.path()).ok()
                 } else {
                     None
@@ -418,18 +437,38 @@ mod data {
         fn compare_to_kind(old: Option<&PathData>, new: Option<&PathData>) -> Option<EventKind> {
             match (old, new) {
                 (Some(old), Some(new)) => {
-                    if new.mtime > old.mtime {
+                    // Known only when both scans hashed the file: a read that failed or
+                    // recovered says nothing about the contents.
+                    let same_contents = old.hash.zip(new.hash).map(|(old, new)| old == new);
+
+                    if same_contents == Some(false) || new.size != old.size {
+                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                    } else if new.mtime == old.mtime {
+                        None
+                    } else if new.size.is_some() && same_contents.is_none() {
+                        // The write time of a regular file cannot tell a write from a `touch`,
+                        // so it is taken for a write unless the hashes rule that out.
+                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                    } else {
                         Some(EventKind::Modify(ModifyKind::Metadata(
                             MetadataKind::WriteTime,
                         )))
-                    } else if new.hash != old.hash {
-                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
-                    } else {
-                        None
                     }
                 }
-                (None, Some(_new)) => Some(EventKind::Create(CreateKind::Any)),
-                (Some(_old), None) => Some(EventKind::Remove(RemoveKind::Any)),
+                (None, Some(new)) => Some(EventKind::Create(if new.file_type.is_dir() {
+                    CreateKind::Folder
+                } else if new.file_type.is_file() {
+                    CreateKind::File
+                } else {
+                    CreateKind::Other
+                })),
+                (Some(old), None) => Some(EventKind::Remove(if old.file_type.is_dir() {
+                    RemoveKind::Folder
+                } else if old.file_type.is_file() {
+                    RemoveKind::File
+                } else {
+                    RemoveKind::Other
+                })),
                 (None, None) => None,
             }
         }
@@ -520,12 +559,12 @@ mod data {
         }
 
         /// Emit io error event.
-        fn emit_io_err<E, P>(&self, err: E, path: Option<P>)
+        fn emit_io_err<E, P>(&self, err: E, path: Option<P>, user_data: Option<u64>)
         where
             E: Into<io::Error>,
             P: Into<PathBuf>,
         {
-            let e = crate::Error::io(err.into());
+            let e = crate::Error::io(err.into()).set_user_data_opt(user_data);
             if let Some(path) = path {
                 self.emit(Err(e.add_path(path.into())));
             } else {
@@ -533,14 +572,43 @@ mod data {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::PathData;
+        use std::time::Instant;
+
+        #[test]
+        fn unavailable_hash_is_not_a_content_change() {
+            let file = tempfile::tempfile().expect("create file");
+            let file_type = file.metadata().expect("read metadata").file_type();
+            let path_data = |hash| PathData {
+                file_type,
+                mtime: 0,
+                size: Some(1),
+                hash,
+                last_check: Instant::now(),
+            };
+
+            for (old, new) in [(Some(1), None), (None, Some(1))] {
+                assert_eq!(
+                    PathData::compare_to_kind(Some(&path_data(old)), Some(&path_data(new))),
+                    None,
+                    "old hash {old:?}, new hash {new:?}"
+                );
+            }
+        }
+    }
 }
 
-/// Polling based `Watcher` implementation.
+/// A [`Watcher`] that detects changes by periodically scanning paths.
 ///
-/// By default scans through all files and checks for changed entries based on their change date.
-/// Can also be changed to perform file content change checks.
+/// Compares modification times and file sizes by default. Enable
+/// [`Config::with_compare_contents`] to also compare file contents.
 ///
-/// See [Config] for more details.
+/// Create and remove events distinguish regular files (`File`), directories (`Folder`), and
+/// other entries (`Other`). With [`Config::with_follow_symlinks`] enabled, symlinks are classified
+/// by their targets; otherwise they are `Other`. Removal events use the last observed type.
 #[derive(Debug)]
 pub struct PollWatcher {
     watches: Arc<Mutex<HashMap<PathBuf, WatchData>>>,
@@ -621,18 +689,18 @@ impl PollWatcher {
             message_channel: tx,
         };
 
-        poll_watcher.run(rx);
+        poll_watcher.run(rx)?;
 
         Ok(poll_watcher)
     }
 
-    fn run(&self, rx: Receiver<PollMessage>) {
+    fn run(&self, rx: Receiver<PollMessage>) -> crate::Result<()> {
         let watches = Arc::clone(&self.watches);
         let data_builder = Arc::clone(&self.data_builder);
         let want_to_stop = Arc::clone(&self.want_to_stop);
         let delay = self.delay;
 
-        let _ = thread::Builder::new()
+        thread::Builder::new()
             .name("notify-rs poll loop".to_string())
             .spawn(move || {
                 // do an immediate first scan, then sleep `delay` between subsequent scans.
@@ -660,9 +728,6 @@ impl PollWatcher {
                     };
 
                     // HINT: Make sure always lock in the same order to avoid deadlock.
-                    //
-                    // FIXME: inconsistent: some place mutex poison cause panic,
-                    // some place just ignore.
                     let scan_res = {
                         let mut watches = watches.lock().unwrap_or_else(|e| e.into_inner());
                         let mut data_builder =
@@ -683,19 +748,18 @@ impl PollWatcher {
                         let _ = done.send(scan_res);
                     }
                 }
-            });
+            })?;
+        Ok(())
     }
 
     /// Watch a path location.
     ///
-    /// QUESTION: this function never return an Error, is it as intend?
-    /// Please also consider the IO Error event problem.
-    fn watch_inner(&mut self, path: &Path, recursive_mode: RecursiveMode) -> crate::Result<()> {
-        let watch_path = WatchPath::new(path)?;
+    /// Return `Err(_)` if the path cannot be watched, e.g. because it does not
+    /// exist or its metadata cannot be read.
+    fn watch_inner(&mut self, path: &Path, config: crate::WatchPathConfig) -> crate::Result<()> {
+        let watch_path = WatchPath::new(path, config.user_data())?;
 
         // HINT: Make sure always lock in the same order to avoid deadlock.
-        //
-        // FIXME: inconsistent: some place mutex poison cause panic, some place just ignore.
         let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
         let mut data_builder = self.data_builder.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -703,14 +767,11 @@ impl PollWatcher {
 
         let watch_data = data_builder.build_watch_data(
             watch_path.clone(),
-            recursive_mode.is_recursive(),
+            config.recursive_mode().is_recursive(),
             self.follow_sylinks,
-        );
+        )?;
 
-        // if create watch_data successful, add it to watching list.
-        if let Some(watch_data) = watch_data {
-            watches.insert(watch_path.absolute, watch_data);
-        }
+        watches.insert(watch_path.absolute, watch_data);
 
         Ok(())
     }
@@ -721,7 +782,6 @@ impl PollWatcher {
     fn unwatch_inner(&mut self, path: &Path) -> crate::Result<()> {
         let path = absolute_path(path)?;
 
-        // FIXME: inconsistent: some place mutex poison cause panic, some place just ignore.
         self.watches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -738,18 +798,29 @@ impl Watcher for PollWatcher {
     }
 
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> crate::Result<()> {
-        self.watch_inner(path, recursive_mode)
+        self.watch_with(path, crate::WatchPathConfig::new(recursive_mode))
+    }
+
+    fn watch_with(&mut self, path: &Path, config: crate::WatchPathConfig) -> crate::Result<()> {
+        let user_data = config.user_data();
+        self.watch_inner(path, config)
+            .map_err(|err| err.set_user_data_opt(user_data))
     }
 
     fn unwatch(&mut self, path: &Path) -> crate::Result<()> {
         self.unwatch_inner(path)
     }
 
-    fn watched_paths(&self) -> crate::Result<Vec<(PathBuf, RecursiveMode)>> {
-        let watches = self.watches.lock().map_err(crate::Error::from)?;
+    fn watched_paths(&self) -> crate::Result<Vec<crate::WatchedPath>> {
+        let watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
         Ok(watches
             .values()
-            .map(|watch| (watch.requested_root().to_path_buf(), watch.recursive_mode()))
+            .map(|watch| {
+                crate::WatchedPath::new(
+                    watch.requested_root().to_path_buf(),
+                    watch.recursive_mode(),
+                )
+            })
             .collect())
     }
 
@@ -767,10 +838,59 @@ impl Drop for PollWatcher {
 #[cfg(test)]
 mod tests {
     use super::PollWatcher;
-    use crate::{test::*, Config, RecursiveMode, Watcher};
+    use crate::{
+        Config, RecursiveMode, WatchedPath, Watcher,
+        event::{CreateKind, DataChange, Event, EventKind, MetadataKind, ModifyKind, RemoveKind},
+        test::*,
+    };
+    use notify_types::event::EventKindMask;
+    use std::{
+        fs,
+        path::Path,
+        sync::mpsc,
+        time::{Duration, UNIX_EPOCH},
+    };
 
     fn watcher() -> (TestWatcher<PollWatcher>, Receiver) {
         poll_watcher_channel()
+    }
+
+    /// Write time of the file watched by [`kinds_after_rewrite`], in milliseconds since the Unix
+    /// epoch. It is a whole second, so that smaller offsets stay within that second.
+    const WRITE_TIME_MS: i64 = 1_700_000_000_000;
+
+    /// Writes `contents` to `path`, then sets its write time `offset_ms` away from
+    /// [`WRITE_TIME_MS`].
+    fn write_at(path: &Path, contents: &str, offset_ms: i64) {
+        fs::write(path, contents).expect("write contents");
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open to set write time")
+            .set_modified(UNIX_EPOCH + Duration::from_millis((WRITE_TIME_MS + offset_ms) as u64))
+            .expect("set write time");
+    }
+
+    /// Watches a file holding `"initial"`, rewrites it with [`write_at`] and returns the event
+    /// kinds reported by the next scan.
+    fn kinds_after_rewrite(config: Config, contents: &str, offset_ms: i64) -> Vec<EventKind> {
+        let tmpdir = testdir();
+        let path = tmpdir.path().join("entry");
+        write_at(&path, "initial", 0);
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher =
+            PollWatcher::new(tx, config.with_manual_polling()).expect("create watcher");
+        watcher
+            .watch(&path, RecursiveMode::NonRecursive)
+            .expect("watch file");
+
+        write_at(&path, contents, offset_ms);
+        watcher.poll_blocking().expect("poll for changes");
+
+        rx.try_iter()
+            .map(|event| event.expect("watch event must not be an error").kind)
+            .collect()
     }
 
     #[test]
@@ -780,19 +900,204 @@ mod tests {
     }
 
     #[test]
-    fn unwatch_with_poisoned_mutex_does_not_panic() {
-        use std::{path::Path, sync::Arc};
+    fn watch_nonexistent_path_returns_path_not_found() {
+        let tmpdir = testdir();
+        let path = tmpdir.path().join("does_not_exist");
 
         let mut watcher = PollWatcher::new(|_| {}, Config::default()).expect("create watcher");
+        let err = watcher
+            .watch(&path, RecursiveMode::Recursive)
+            .expect_err("watching a nonexistent path must return an error");
+
+        assert!(matches!(err.kind, crate::ErrorKind::PathNotFound));
+        assert_eq!(err.paths, vec![path]);
+
+        let watched = watcher.watched_paths().expect("list watched paths");
+        assert!(
+            watched.is_empty(),
+            "a failed watch must not be registered, got {watched:?}"
+        );
+    }
+
+    #[test]
+    fn watch_existing_paths_succeed() {
+        let tmpdir = testdir();
+        let file = tmpdir.path().join("entry");
+        std::fs::write(&file, "contents").expect("write file");
+
+        let mut watcher = PollWatcher::new(|_| {}, Config::default()).expect("create watcher");
+        watcher
+            .watch(&file, RecursiveMode::NonRecursive)
+            .expect("watch existing file");
+        watcher
+            .watch(tmpdir.path(), RecursiveMode::Recursive)
+            .expect("watch existing directory");
+
+        let watched = watcher.watched_paths().expect("list watched paths");
+        assert_eq!(watched.len(), 2);
+    }
+
+    #[test]
+    fn classifies_file_changes() {
+        let data = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let write_time = EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime));
+
+        // (contents, write time offset, kind without content comparison, kind with it)
+        let cases = [
+            // An ordinary write.
+            ("updated", 10_000, Some(data), Some(data)),
+            // A size change under the same write time.
+            ("longer contents", 0, Some(data), Some(data)),
+            // An overwrite of the same size with an older write time.
+            ("updated", -10_000, Some(data), Some(data)),
+            // Neither size nor write time changes: only the hash shows the write.
+            ("updated", 0, None, Some(data)),
+            // Only the write time changes: a write, unless the hash rules that out.
+            ("initial", 10_000, Some(data), Some(write_time)),
+            ("initial", -10_000, Some(data), Some(write_time)),
+            ("initial", 100, Some(data), Some(write_time)),
+            // Nothing changes.
+            ("initial", 0, None, None),
+        ];
+
+        for (contents, offset_ms, without_hash, with_hash) in cases {
+            for (compare_contents, expected) in [(false, without_hash), (true, with_hash)] {
+                let config = Config::default().with_compare_contents(compare_contents);
+                assert_eq!(
+                    kinds_after_rewrite(config, contents, offset_ms),
+                    Vec::from_iter(expected),
+                    "contents={contents:?}, offset_ms={offset_ms}, \
+                     compare_contents={compare_contents}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modify_data_mask_passes_file_writes() {
+        for compare_contents in [false, true] {
+            let config = Config::default()
+                .with_event_kinds(EventKindMask::MODIFY_DATA)
+                .with_compare_contents(compare_contents);
+            assert_eq!(
+                kinds_after_rewrite(config, "updated", 10_000),
+                [EventKind::Modify(ModifyKind::Data(DataChange::Any))],
+                "compare_contents={compare_contents}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_symlink_and_directory_mtime_changes_as_write_time() {
+        use std::os::unix::fs::symlink;
+
+        use nix::{
+            fcntl::AT_FDCWD,
+            sys::{
+                stat::{UtimensatFlags, utimensat},
+                time::TimeSpec,
+            },
+        };
+
+        use crate::event::Event;
+
+        for compare_contents in [false, true] {
+            let tmpdir = testdir();
+            let link = tmpdir.path().join("link");
+            symlink("missing", &link).expect("create dangling symlink");
+
+            let set_mtime = |path: &Path, secs, nanos| {
+                utimensat(
+                    AT_FDCWD,
+                    path,
+                    &TimeSpec::UTIME_OMIT,
+                    &TimeSpec::new(secs, nanos),
+                    UtimensatFlags::NoFollowSymlink,
+                )
+                .expect("set mtime");
+            };
+            set_mtime(&link, 1_700_000_000, 100_000_000);
+            set_mtime(tmpdir.path(), 1_700_000_000, 0);
+
+            let (tx, rx) = mpsc::channel();
+            let config = Config::default()
+                .with_manual_polling()
+                .with_follow_symlinks(false)
+                .with_compare_contents(compare_contents);
+            let mut watcher = PollWatcher::new(tx, config).expect("create watcher");
+            watcher
+                .watch(tmpdir.path(), RecursiveMode::Recursive)
+                .expect("watch directory");
+
+            // Symlink write times are compared to the nanosecond, directory ones to the second.
+            // Each of them moves forwards first and then backwards.
+            let steps = [
+                (link.as_path(), 1_700_000_000, 300_000_000),
+                (link.as_path(), 1_700_000_000, 200_000_000),
+                (tmpdir.path(), 1_700_000_002, 0),
+                (tmpdir.path(), 1_700_000_001, 0),
+            ];
+            for (path, secs, nanos) in steps {
+                set_mtime(path, secs, nanos);
+                watcher.poll_blocking().expect("poll for changes");
+
+                let events = rx
+                    .try_iter()
+                    .collect::<crate::Result<Vec<_>>>()
+                    .expect("watch events must not be errors");
+                assert_eq!(
+                    events,
+                    vec![
+                        Event::new(EventKind::Modify(ModifyKind::Metadata(
+                            MetadataKind::WriteTime,
+                        )))
+                        .add_path(path.to_path_buf())
+                    ],
+                    "compare_contents={compare_contents}, secs={secs}, nanos={nanos}"
+                );
+            }
+
+            watcher.poll_blocking().expect("poll without changes");
+            assert!(rx.try_recv().is_err(), "unchanged paths emitted an event");
+        }
+    }
+
+    #[test]
+    fn watch_operations_recover_poisoned_mutexes() {
+        use std::{path::Path, sync::Arc};
+
+        let tmpdir = testdir();
+        let mut watcher = PollWatcher::new(|_| {}, Config::default().with_manual_polling())
+            .expect("create watcher");
 
         let watches = Arc::clone(&watcher.watches);
-        let _ = std::thread::spawn(move || {
-            let _guard = watches.lock().expect("lock watches");
-            panic!("poison watches mutex for test");
+        let data_builder = Arc::clone(&watcher.data_builder);
+        std::thread::spawn(move || {
+            let _watches = watches.lock().expect("lock watches");
+            let _data_builder = data_builder.lock().expect("lock data builder");
+            panic!("poison polling mutexes for test");
         })
-        .join();
+        .join()
+        .expect_err("poisoning thread must panic");
 
-        // Ensure poisoned mutex recovery path does not panic in unwatch_inner.
+        watcher
+            .watch(tmpdir.path(), RecursiveMode::Recursive)
+            .expect("watch after poisoning");
+        assert_eq!(
+            watcher.watched_paths().expect("list after poisoning"),
+            vec![WatchedPath::new(
+                tmpdir.path().to_path_buf(),
+                RecursiveMode::Recursive
+            )]
+        );
+        watcher.poll_blocking().expect("poll after poisoning");
+        watcher
+            .unwatch(tmpdir.path())
+            .expect("unwatch after poisoning");
+        assert!(watcher.watched_paths().unwrap().is_empty());
+
+        // Recovering a poisoned mutex still reports missing watches as errors.
         let result = watcher.unwatch_inner(Path::new("/path/that/is/not/watched"));
         assert!(result.is_err());
     }
@@ -815,11 +1120,11 @@ mod tests {
             .expect("watch dir b");
 
         let watched = watcher.watched_paths().expect("list watched paths");
-        assert!(watched.contains(&(
+        assert!(watched.contains(&WatchedPath::new(
             dir_a.canonicalize().expect("canonicalize dir a"),
             RecursiveMode::Recursive,
         )));
-        assert!(watched.contains(&(
+        assert!(watched.contains(&WatchedPath::new(
             dir_b.canonicalize().expect("canonicalize dir b"),
             RecursiveMode::NonRecursive,
         )));
@@ -829,11 +1134,11 @@ mod tests {
         let watched = watcher
             .watched_paths()
             .expect("list watched paths after unwatch");
-        assert!(!watched.contains(&(
+        assert!(!watched.contains(&WatchedPath::new(
             dir_a.canonicalize().expect("canonicalize dir a"),
             RecursiveMode::Recursive,
         )));
-        assert!(watched.contains(&(
+        assert!(watched.contains(&WatchedPath::new(
             dir_b.canonicalize().expect("canonicalize dir b"),
             RecursiveMode::NonRecursive,
         )));
@@ -854,16 +1159,19 @@ mod tests {
             .expect("watch non-recursively");
 
         let watched = watcher.watched_paths().expect("list watched paths");
-        assert!(watched.contains(&(root.clone(), RecursiveMode::NonRecursive)));
-        assert!(!watched.contains(&(root.clone(), RecursiveMode::Recursive)));
+        assert!(watched.contains(&WatchedPath::new(root.clone(), RecursiveMode::NonRecursive)));
+        assert!(!watched.contains(&WatchedPath::new(root.clone(), RecursiveMode::Recursive)));
         assert_eq!(
-            watched.iter().filter(|(path, _mode)| path == &root).count(),
+            watched
+                .iter()
+                .filter(|watched| watched.path == root)
+                .count(),
             1
         );
 
         watcher.unwatch(tmpdir.path()).expect("unwatch");
         let watched = watcher.watched_paths().expect("list watched paths");
-        assert!(!watched.iter().any(|(path, _mode)| path == &root));
+        assert!(!watched.iter().any(|watched| watched.path == root));
     }
 
     #[test]
@@ -879,7 +1187,10 @@ mod tests {
         rx.sleep_until_exists(&path);
         rx.sleep_until_walkdir_returns_set(tmpdir.path(), [&path]);
 
-        rx.wait_ordered_exact([expected(&path).create_any()]);
+        rx.wait_unordered_exact([
+            expected(&path).create_file(),
+            expected(tmpdir.path()).modify_meta_mtime().optional(),
+        ]);
     }
 
     #[test]
@@ -895,7 +1206,62 @@ mod tests {
         rx.sleep_until_exists(&path);
         rx.sleep_until_walkdir_returns_set(tmpdir.path(), [&path]);
 
-        rx.wait_ordered_exact([expected(&path).create_any()]);
+        rx.wait_unordered_exact([
+            expected(&path).create_folder(),
+            expected(tmpdir.path()).modify_meta_mtime().optional(),
+        ]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_symlinks_according_to_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let targets = testdir();
+        fs::write(targets.path().join("file"), "contents").expect("create target file");
+        fs::create_dir(targets.path().join("directory")).expect("create target directory");
+
+        let cases = [
+            (false, "file", CreateKind::Other, RemoveKind::Other),
+            (false, "directory", CreateKind::Other, RemoveKind::Other),
+            (false, "missing", CreateKind::Other, RemoveKind::Other),
+            (true, "file", CreateKind::File, RemoveKind::File),
+            (true, "directory", CreateKind::Folder, RemoveKind::Folder),
+        ];
+        for (follow_symlinks, target, create_kind, remove_kind) in cases {
+            for compare_contents in [false, true] {
+                let tmpdir = testdir();
+                let path = tmpdir.path().join("link");
+                let (tx, rx) = mpsc::channel();
+                let config = Config::default()
+                    .with_manual_polling()
+                    .with_follow_symlinks(follow_symlinks)
+                    .with_compare_contents(compare_contents)
+                    .with_event_kinds(EventKindMask::CREATE | EventKindMask::REMOVE);
+                let mut watcher = PollWatcher::new(tx, config).expect("create watcher");
+                watcher
+                    .watch(tmpdir.path(), RecursiveMode::Recursive)
+                    .expect("watch directory");
+
+                symlink(targets.path().join(target), &path).expect("create symlink");
+                watcher.poll_blocking().expect("poll creation");
+                assert_eq!(
+                    rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                    [Event::new(EventKind::Create(create_kind)).add_path(path.clone())],
+                    "target={target}, follow_symlinks={follow_symlinks}, \
+                     compare_contents={compare_contents}"
+                );
+
+                fs::remove_file(&path).expect("remove symlink");
+                watcher.poll_blocking().expect("poll removal");
+                assert_eq!(
+                    rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                    [Event::new(EventKind::Remove(remove_kind)).add_path(path)],
+                    "target={target}, follow_symlinks={follow_symlinks}, \
+                     compare_contents={compare_contents}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -910,6 +1276,7 @@ mod tests {
         rx.sleep_until_walkdir_returns_set(tmpdir.path(), [&path]);
 
         watcher.watch_recursively(&tmpdir);
+
         std::fs::write(&path, b"123").expect("Unable to write");
 
         assert!(
@@ -938,7 +1305,67 @@ mod tests {
         rx.sleep_while_parent_contains(&path);
         rx.sleep_until_walkdir_returns_set::<&str>(tmpdir.path(), []);
 
-        rx.wait_ordered_exact([expected(&path).remove_any()]);
+        rx.wait_unordered_exact([
+            expected(&path).remove_file(),
+            expected(tmpdir.path()).modify_meta_mtime().optional(),
+        ]);
+    }
+
+    #[test]
+    fn remove_dir() {
+        for compare_contents in [false, true] {
+            let tmpdir = testdir();
+            let path = tmpdir.path().join("entry");
+            fs::create_dir(&path).expect("create directory");
+
+            let (tx, rx) = mpsc::channel();
+            let config = Config::default()
+                .with_manual_polling()
+                .with_compare_contents(compare_contents)
+                .with_event_kinds(EventKindMask::REMOVE);
+            let mut watcher = PollWatcher::new(tx, config).expect("create watcher");
+            watcher
+                .watch(tmpdir.path(), RecursiveMode::NonRecursive)
+                .expect("watch directory");
+
+            fs::remove_dir(&path).expect("remove directory");
+            watcher.poll_blocking().expect("poll removal");
+            assert_eq!(
+                rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                [Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(path)],
+                "compare_contents={compare_contents}"
+            );
+        }
+    }
+
+    #[test]
+    fn removal_uses_last_observed_type() {
+        let tmpdir = testdir();
+        let path = tmpdir.path().join("entry");
+        fs::write(&path, "contents").expect("create file");
+
+        let (tx, rx) = mpsc::channel();
+        let config = Config::default()
+            .with_manual_polling()
+            .with_event_kinds(EventKindMask::REMOVE);
+        let mut watcher = PollWatcher::new(tx, config).expect("create watcher");
+        watcher
+            .watch(tmpdir.path(), RecursiveMode::NonRecursive)
+            .expect("watch directory");
+
+        // Replace the file between scans. Even when modification events are filtered out,
+        // the next scan must retain the new type for a later removal.
+        fs::remove_file(&path).expect("remove file");
+        fs::create_dir(&path).expect("replace with directory");
+        watcher.poll_blocking().expect("poll replacement");
+        assert!(rx.try_iter().next().is_none());
+
+        fs::remove_dir(&path).expect("remove directory");
+        watcher.poll_blocking().expect("poll removal");
+        assert_eq!(
+            rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            [Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(path)]
+        );
     }
 
     #[test]
@@ -966,8 +1393,9 @@ mod tests {
         rx.sleep_until_walkdir_returns_set(tmpdir.path(), [&new_path]);
 
         rx.wait_unordered_exact([
-            expected(&path).remove_any(),
-            expected(&new_path).create_any(),
+            expected(&path).remove_file(),
+            expected(&new_path).create_file(),
+            expected(tmpdir.path()).modify_meta_mtime().optional(),
         ]);
     }
 
@@ -1034,10 +1462,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("should receive CREATE event")
             .expect("event should not be an error");
-        assert!(
-            event.kind.is_create(),
-            "Expected CREATE event, got: {event:?}"
-        );
+        assert_eq!(event.kind, EventKind::Create(CreateKind::File));
 
         // Modify the file - should NOT generate event (filtered by mask)
         std::fs::write(&path, "modified content").expect("write modified");
